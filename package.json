@@ -7,7 +7,7 @@
   "main": "electron/main.cjs",
   "scripts": {
     "dev": "vite",
-    "build": "vite build",
+    "build": "tsc && vite build",
     "preview": "vite preview",
     "windows:dev": "electron .",
     "windows:build": "npm run build && electron-builder --win",
@@ -40,7 +40,7 @@
   },
   "build": {
     "appId": "ar.mialmacen.pos",
-    "productName": "MI ALMACÉN POS",
+    "productName": "NEXORA POS",
     "directories": {
       "output": "release"
     },

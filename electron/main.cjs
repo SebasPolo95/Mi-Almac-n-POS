@@ -7,7 +7,7 @@ function createWindow() {
     height: 820,
     minWidth: 960,
     minHeight: 640,
-    title: 'MI ALMACÉN POS',
+    title: 'NEXORA POS — Tu comercio, más simple',
     icon: path.join(__dirname, '../public/icon-512.png'),
     autoHideMenuBar: true,
     webPreferences: {

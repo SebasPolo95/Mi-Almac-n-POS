@@ -1,23 +1,67 @@
-const CACHE_NAME = 'mi-almacen-pos-v2';
-const APP_SHELL = [
-  '/',
-  '/index.html',
-  '/manifest.webmanifest',
-  '/icon-192.png',
-  '/icon-512.png',
-  '/apple-touch-icon.png',
-  '/icon-192.svg',
-  '/icon-512.svg'
+const CACHE_NAME = 'nexora-pos-v4';
+
+const ESSENTIAL_SHELL = [
+  './',
+  './index.html',
+  './manifest.webmanifest',
 ];
+
+const OPTIONAL_ASSETS = [
+  './favicon.svg',
+  './favicon-32x32.png',
+  './icon-192.png',
+  './icon-512.png',
+  './icon-maskable-512.png',
+  './apple-touch-icon.png',
+  './icon-192.svg',
+  './icon-512.svg',
+  './icon-monochrome.svg',
+  './brand/nexora-symbol.svg',
+];
+
+async function extractViteBundleAssets(cache) {
+  const htmlRes = await cache.match('./index.html');
+  if (!htmlRes) return [];
+  const html = await htmlRes.text();
+  const matches = new Set();
+  const assetRegex = /(?:src|href)=["'](\.?\/assets\/[^"']+\.(?:js|css))["']/gi;
+  let match;
+  while ((match = assetRegex.exec(html)) !== null) {
+    const raw = match[1];
+    matches.add(raw.startsWith('./') ? raw : `./${raw.replace(/^\/+/, '')}`);
+  }
+  return Array.from(matches);
+}
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL))
+    (async () => {
+      const cache = await caches.open(CACHE_NAME);
+      // 1. Recursos esenciales obligatorios: si fallan, se aborta la instalación y no se borra la caché previa
+      await cache.addAll(ESSENTIAL_SHELL);
+
+      // 2. Bundles JS y CSS generados por Vite en dist/assets/: precarga obligatoria si están declarados en index.html
+      const bundleAssets = await extractViteBundleAssets(cache);
+      if (bundleAssets.length > 0) {
+        await cache.addAll(bundleAssets);
+      }
+
+      // 3. Recursos gráficos opcionales: tolerantes a fallos
+      await Promise.allSettled(
+        OPTIONAL_ASSETS.map((url) =>
+          cache.add(url).catch(() => {
+            // No bloquear la instalación offline si falla un ícono secundario
+          })
+        )
+      );
+
+      await self.skipWaiting();
+    })()
   );
-  self.skipWaiting();
 });
 
 self.addEventListener('activate', (event) => {
+  // Solo se ejecuta cuando install finalizó con éxito; recién aquí se eliminan cachés anteriores
   event.waitUntil(
     caches.keys().then((keys) =>
       Promise.all(
@@ -44,11 +88,13 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       fetch(request)
         .then((response) => {
-          const copy = response.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+          if (response && response.status === 200) {
+            const copy = response.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+          }
           return response;
         })
-        .catch(() => caches.match('/index.html'))
+        .catch(() => caches.match('./index.html'))
     );
     return;
   }

@@ -1,26 +1,38 @@
 {
-  "name": "MI ALMACÉN POS",
-  "short_name": "Mi Almacén",
-  "description": "Sistema de Punto de Venta, Stock y Caja para almacenes y kioscos argentinos.",
-  "start_url": "/",
-  "scope": "/",
+  "name": "NEXORA POS",
+  "short_name": "NEXORA POS",
+  "description": "Tu comercio, más simple. Sistema profesional de Punto de Venta, Stock y Caja offline-first.",
+  "start_url": "./",
+  "scope": "./",
   "display": "standalone",
   "orientation": "any",
-  "background_color": "#f8fafc",
-  "theme_color": "#0f172a",
+  "background_color": "#0b1f3a",
+  "theme_color": "#0b1f3a",
   "lang": "es-AR",
   "icons": [
     {
-      "src": "/icon-192.png",
+      "src": "./icon-192.png",
       "sizes": "192x192",
       "type": "image/png",
-      "purpose": "any maskable"
+      "purpose": "any"
     },
     {
-      "src": "/icon-512.png",
+      "src": "./icon-512.png",
       "sizes": "512x512",
       "type": "image/png",
-      "purpose": "any maskable"
+      "purpose": "any"
+    },
+    {
+      "src": "./icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "./icon-monochrome.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "monochrome"
     }
   ]
 }

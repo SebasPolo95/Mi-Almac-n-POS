@@ -115,7 +115,7 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
     <div className="app-shell">
       <aside className="sidebar no-print">
         <div className="sidebar-brand">
-          <div className="brand-mark" aria-hidden="true">N</div>
+          <img src={`${import.meta.env.BASE_URL}brand/nexora-symbol.svg`} alt="NEXORA POS" className="brand-mark" style={{ background: 'transparent', padding: 0 }} />
           <div style={{ minWidth: 0 }}>
             <h1>NEXORA POS</h1>
             <span>Tu comercio, más simple</span>
@@ -291,7 +291,7 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
           <div className="mobile-drawer" onClick={(e) => e.stopPropagation()}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                <div className="brand-mark" style={{ width: 32, height: 32, fontSize: '0.9rem' }}>N</div>
+                <img src={`${import.meta.env.BASE_URL}brand/nexora-symbol.svg`} alt="NEXORA POS" style={{ width: 32, height: 32, borderRadius: 8, flexShrink: 0 }} />
                 <div>
                   <div style={{ fontWeight: 800, fontSize: '0.95rem' }}>NEXORA POS</div>
                   <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Tu comercio, más simple</div>

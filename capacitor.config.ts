@@ -2,7 +2,7 @@ import type { CapacitorConfig } from '@capacitor/cli';
 
 const config: CapacitorConfig = {
   appId: 'ar.mialmacen.pos',
-  appName: 'MI ALMACÉN POS',
+  appName: 'NEXORA POS',
   webDir: 'dist',
   server: {
     androidScheme: 'https',

@@ -1,0 +1,1658 @@
+import { Router, Request, Response, NextFunction } from 'express';
+import fs from 'fs';
+import path from 'path';
+import { pool } from './db.js';
+import {
+  AuthUser,
+  hashSecretAsync,
+  PosRole,
+  requireAuth,
+  requireRoles,
+  revokeToken,
+  signToken,
+  verifySecretAsync,
+} from './auth.js';
+import { getSignedDownloadUrl, uploadObject } from './storage.js';
+
+export const router = Router();
+
+const BACKUP_DIR = process.env.BACKUP_DIR || '/backups';
+
+// Rate limiter en memoria para endpoints críticos de autenticación
+const rateAttempts = new Map<string, { count: number; lockedUntil: number }>();
+const MAX_AUTH_ATTEMPTS = 5;
+const LOCK_WINDOW_MS = 5 * 60 * 1000;
+
+function authRateLimit(req: Request, res: Response, next: NextFunction): void {
+  const key = `${req.ip || 'unknown'}:${req.path}`;
+  const now = Date.now();
+  const entry = rateAttempts.get(key);
+  if (entry && entry.lockedUntil > now) {
+    const mins = Math.ceil((entry.lockedUntil - now) / 60000);
+    res.status(429).json({
+      error: `Demasiados intentos fallidos. Intentá nuevamente en ${mins} minuto(s).`,
+    });
+    return;
+  }
+  next();
+}
+
+function recordAuthFailure(req: Request): void {
+  const key = `${req.ip || 'unknown'}:${req.path}`;
+  const now = Date.now();
+  const current = rateAttempts.get(key);
+  const nextCount = current && current.lockedUntil <= now ? 1 : (current?.count || 0) + 1;
+  rateAttempts.set(key, {
+    count: nextCount,
+    lockedUntil: nextCount >= MAX_AUTH_ATTEMPTS ? now + LOCK_WINDOW_MS : 0,
+  });
+}
+
+function clearAuthFailures(req: Request): void {
+  rateAttempts.delete(`${req.ip || 'unknown'}:${req.path}`);
+}
+
+const VALID_ROLES: PosRole[] = ['admin', 'encargado', 'cajero', 'repositor', 'auditor'];
+
+const ROLE_MATRIX: Record<PosRole, {
+  canReadCostPrice: boolean;
+  canWriteProducts: boolean;
+  canAdjustStock: boolean;
+  canRegisterSales: boolean;
+  canVoidOrDeleteSales: boolean;
+  canManageCash: boolean;
+  canViewReports: boolean;
+  canViewAudit: boolean;
+  canManageBackups: boolean;
+  canManageSuppliers: boolean;
+  canManagePurchases: boolean;
+  canManageCustomers: boolean;
+  canEditCreditLimit: boolean;
+  canCollectCustomerDebt: boolean;
+}> = {
+  admin: {
+    canReadCostPrice: true,
+    canWriteProducts: true,
+    canAdjustStock: true,
+    canRegisterSales: true,
+    canVoidOrDeleteSales: true,
+    canManageCash: true,
+    canViewReports: true,
+    canViewAudit: true,
+    canManageBackups: true,
+    canManageSuppliers: true,
+    canManagePurchases: true,
+    canManageCustomers: true,
+    canEditCreditLimit: true,
+    canCollectCustomerDebt: true,
+  },
+  encargado: {
+    canReadCostPrice: true,
+    canWriteProducts: true,
+    canAdjustStock: true,
+    canRegisterSales: true,
+    canVoidOrDeleteSales: true,
+    canManageCash: true,
+    canViewReports: true,
+    canViewAudit: true,
+    canManageBackups: false,
+    canManageSuppliers: true,
+    canManagePurchases: true,
+    canManageCustomers: true,
+    canEditCreditLimit: true,
+    canCollectCustomerDebt: true,
+  },
+  cajero: {
+    canReadCostPrice: false,
+    canWriteProducts: false,
+    canAdjustStock: false,
+    canRegisterSales: true,
+    canVoidOrDeleteSales: false,
+    canManageCash: true,
+    canViewReports: false,
+    canViewAudit: false,
+    canManageBackups: false,
+    canManageSuppliers: false,
+    canManagePurchases: false,
+    canManageCustomers: false,
+    canEditCreditLimit: false,
+    canCollectCustomerDebt: true,
+  },
+  repositor: {
+    canReadCostPrice: false,
+    canWriteProducts: false,
+    canAdjustStock: true,
+    canRegisterSales: false,
+    canVoidOrDeleteSales: false,
+    canManageCash: false,
+    canViewReports: false,
+    canViewAudit: false,
+    canManageBackups: false,
+    canManageSuppliers: false,
+    canManagePurchases: false,
+    canManageCustomers: false,
+    canEditCreditLimit: false,
+    canCollectCustomerDebt: false,
+  },
+  auditor: {
+    canReadCostPrice: true,
+    canWriteProducts: false,
+    canAdjustStock: false,
+    canRegisterSales: false,
+    canVoidOrDeleteSales: false,
+    canManageCash: false,
+    canViewReports: true,
+    canViewAudit: true,
+    canManageBackups: true,
+    canManageSuppliers: false,
+    canManagePurchases: false,
+    canManageCustomers: false,
+    canEditCreditLimit: false,
+    canCollectCustomerDebt: false,
+  },
+};
+
+// 1. SETUP INICIAL SEGURO (Solo permitido cuando no existe ningún usuario)
+router.post('/auth/setup', authRateLimit, async (req, res) => {
+  const { nombre_completo, email, password, pin } = req.body || {};
+  if (!nombre_completo || !email || !password || String(password).length < 8) {
+    res.status(400).json({ error: 'Nombre, email válido y contraseña (mín. 8 caracteres) son obligatorios.' });
+    return;
+  }
+
+  const { rows: countRows } = await pool.query('SELECT COUNT(*)::int AS total FROM perfiles_usuario');
+  if (countRows[0].total > 0) {
+    res.status(403).json({ error: 'La configuración inicial ya fue realizada.' });
+    return;
+  }
+
+  const passHash = await hashSecretAsync(String(password));
+  const pinHash = pin ? await hashSecretAsync(String(pin)) : null;
+
+  const { rows } = await pool.query(
+    `INSERT INTO perfiles_usuario (sucursal_id, nombre_completo, email, password_hash, pin_hash, rol)
+     VALUES ('00000000-0000-0000-0000-000000000001', $1, $2, $3, $4, 'admin')
+     RETURNING id, nombre_completo, email, rol, token_version`,
+    [String(nombre_completo).trim(), String(email).trim().toLowerCase(), passHash, pinHash]
+  );
+
+  const authUser: AuthUser = {
+    id: rows[0].id,
+    nombre_completo: rows[0].nombre_completo,
+    email: rows[0].email,
+    rol: rows[0].rol,
+    token_version: rows[0].token_version,
+  };
+  res.json({ token: signToken(authUser), user: authUser });
+});
+
+// 2. AUTENTICACIÓN (Email/Password, PIN con bloqueo, Refresh y Logout)
+router.post('/auth/login', authRateLimit, async (req, res) => {
+  const { email, password } = req.body || {};
+  if (!email || !password) {
+    res.status(400).json({ error: 'Email y contraseña requeridos.' });
+    return;
+  }
+
+  const { rows } = await pool.query(
+    'SELECT * FROM perfiles_usuario WHERE email = $1 AND activo = true',
+    [String(email).trim().toLowerCase()]
+  );
+  const user = rows[0];
+  if (!user || !(await verifySecretAsync(String(password), user.password_hash))) {
+    recordAuthFailure(req);
+    res.status(401).json({ error: 'Credenciales inválidas' });
+    return;
+  }
+
+  clearAuthFailures(req);
+  const authUser: AuthUser = {
+    id: user.id,
+    nombre_completo: user.nombre_completo,
+    email: user.email,
+    rol: user.rol,
+    token_version: user.token_version,
+  };
+  res.json({ token: signToken(authUser), user: authUser });
+});
+
+router.post('/auth/pin', authRateLimit, async (req, res) => {
+  const { pin, email } = req.body || {};
+  const cleanPin = String(pin || '').trim();
+  if (cleanPin.length < 4) {
+    res.status(400).json({ error: 'PIN inválido.' });
+    return;
+  }
+
+  const query = email
+    ? 'SELECT * FROM perfiles_usuario WHERE email = $1 AND activo = true AND pin_hash IS NOT NULL'
+    : 'SELECT * FROM perfiles_usuario WHERE activo = true AND pin_hash IS NOT NULL';
+  const params = email ? [String(email).trim().toLowerCase()] : [];
+  const { rows } = await pool.query(query, params);
+
+  let matched = null;
+  for (const u of rows) {
+    if (u.pin_locked_until && new Date(u.pin_locked_until).getTime() > Date.now()) {
+      continue;
+    }
+    if (await verifySecretAsync(cleanPin, u.pin_hash)) {
+      matched = u;
+      break;
+    }
+  }
+
+  if (!matched) {
+    recordAuthFailure(req);
+    if (email && rows[0]) {
+      const nextAttempts = (rows[0].failed_pin_attempts || 0) + 1;
+      const lockUntil = nextAttempts >= 5 ? new Date(Date.now() + LOCK_WINDOW_MS).toISOString() : null;
+      await pool.query(
+        'UPDATE perfiles_usuario SET failed_pin_attempts = $1, pin_locked_until = $2 WHERE id = $3',
+        [nextAttempts, lockUntil, rows[0].id]
+      );
+    }
+    res.status(401).json({ error: 'PIN incorrecto o usuario bloqueado temporalmente' });
+    return;
+  }
+
+  clearAuthFailures(req);
+  await pool.query(
+    'UPDATE perfiles_usuario SET failed_pin_attempts = 0, pin_locked_until = NULL WHERE id = $1',
+    [matched.id]
+  );
+
+  const authUser: AuthUser = {
+    id: matched.id,
+    nombre_completo: matched.nombre_completo,
+    email: matched.email,
+    rol: matched.rol,
+    token_version: matched.token_version,
+  };
+  res.json({ token: signToken(authUser), user: authUser });
+});
+
+router.post('/auth/refresh', requireAuth, async (req, res) => {
+  const user = (req as Request & { user: AuthUser }).user;
+  const newToken = signToken({
+    id: user.id,
+    nombre_completo: user.nombre_completo,
+    email: user.email,
+    rol: user.rol,
+    token_version: user.token_version,
+  });
+  res.json({ token: newToken });
+});
+
+router.post('/auth/logout', requireAuth, async (req, res) => {
+  const user = (req as Request & { user: AuthUser }).user;
+  if (user.jti) {
+    await revokeToken(user.jti);
+  }
+  res.json({ status: 'logged_out' });
+});
+
+// 3. PRODUCTOS (Oculta precio_costo automáticamente si el rol no tiene canReadCostPrice)
+router.get('/productos', requireAuth, async (req, res) => {
+  const user = (req as Request & { user: AuthUser }).user;
+  const perms = ROLE_MATRIX[user.rol];
+  const canSeeCost = Boolean(perms?.canReadCostPrice);
+  const { rows } = await pool.query('SELECT * FROM productos ORDER BY nombre ASC');
+  const sanitized = canSeeCost
+    ? rows
+    : rows.map((row) => ({ ...row, precio_costo: null, margen_porcentaje: null, recargo_porcentaje: null }));
+  res.json(sanitized);
+});
+
+router.get('/productos/sync', requireAuth, async (req, res) => {
+  const user = (req as Request & { user: AuthUser }).user;
+  const perms = ROLE_MATRIX[user.rol];
+  const canSeeCost = Boolean(perms?.canReadCostPrice);
+  const updatedSince = typeof req.query.updated_since === 'string' ? req.query.updated_since.trim() : '';
+
+  const { rows: timeRows } = await pool.query('SELECT now() AS server_time');
+  const serverTime = timeRows[0].server_time;
+
+  const { rows } = updatedSince
+    ? await pool.query(
+        'SELECT * FROM productos WHERE actualizado_en >= $1::timestamptz ORDER BY actualizado_en ASC',
+        [updatedSince]
+      )
+    : await pool.query('SELECT * FROM productos ORDER BY nombre ASC');
+
+  const sanitized = canSeeCost
+    ? rows
+    : rows.map((row) => ({ ...row, precio_costo: null, margen_porcentaje: null, recargo_porcentaje: null }));
+  res.json({ server_time: serverTime, products: sanitized });
+});
+
+router.post('/productos', requireAuth, requireRoles('admin', 'encargado'), async (req, res) => {
+  const p = req.body || {};
+  if (!p.nombre || Number(p.precio_venta) < 0 || Number(p.precio_costo) < 0) {
+    res.status(400).json({ error: 'Datos de producto inválidos.' });
+    return;
+  }
+
+  if (p.id && p.expected_version !== undefined) {
+    const { rows: curRows } = await pool.query('SELECT * FROM productos WHERE id = $1::uuid', [p.id]);
+    if (curRows.length > 0 && Number(curRows[0].version) !== Number(p.expected_version)) {
+      res.status(409).json({
+        error: 'Conflicto de versión: el producto fue modificado desde otro terminal.',
+        server_product: curRows[0],
+      });
+      return;
+    }
+  }
+
+  // IMPORTANTE: Nunca sobrescribir stock_actual en actualizaciones generales; el stock se modifica por movimientos transaccionales
+  const { rows } = await pool.query(
+    `INSERT INTO productos (id, nombre, codigo_barras, codigo_interno, categoria, precio_costo, precio_venta, margen_porcentaje, recargo_porcentaje, stock_actual, stock_minimo, proveedor, activo, es_favorito, version)
+     VALUES (COALESCE($1::uuid, gen_random_uuid()), $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, COALESCE($13, true), COALESCE($14, false), 1)
+     ON CONFLICT (id) DO UPDATE SET
+       nombre = EXCLUDED.nombre,
+       codigo_barras = EXCLUDED.codigo_barras,
+       codigo_interno = EXCLUDED.codigo_interno,
+       categoria = EXCLUDED.categoria,
+       precio_costo = EXCLUDED.precio_costo,
+       precio_venta = EXCLUDED.precio_venta,
+       margen_porcentaje = EXCLUDED.margen_porcentaje,
+       recargo_porcentaje = EXCLUDED.recargo_porcentaje,
+       stock_minimo = EXCLUDED.stock_minimo,
+       proveedor = EXCLUDED.proveedor,
+       activo = EXCLUDED.activo,
+       es_favorito = EXCLUDED.es_favorito,
+       version = productos.version + 1,
+       actualizado_en = now()
+     RETURNING *`,
+    [
+      p.id || null,
+      String(p.nombre).trim(),
+      p.codigo_barras || '',
+      p.codigo_interno || '',
+      p.categoria || 'General',
+      Number(p.precio_costo) || 0,
+      Number(p.precio_venta) || 0,
+      Number(p.margen_porcentaje) || 0,
+      Number(p.recargo_porcentaje) || 0,
+      Number(p.stock_actual) || 0,
+      Number(p.stock_minimo) || 5,
+      p.proveedor || '',
+      p.activo ?? true,
+      Boolean(p.es_favorito),
+    ]
+  );
+  res.json(rows[0]);
+});
+
+// 4. SINCRONIZACIÓN ATÓMICA E IDEMPOTENTE DE VENTAS OFFLINE
+router.post('/rpc/sync_venta', requireAuth, requireRoles('admin', 'encargado', 'cajero'), async (req, res) => {
+  const v = req.body || {};
+  if (!v.client_tx_id || !Array.isArray(v.items) || v.items.length === 0) {
+    res.status(400).json({ error: 'Venta inválida o sin ítems.' });
+    return;
+  }
+
+  // Validación estricta de pagos y vuelto en servidor
+  const pagos = Array.isArray(v.pagos) ? v.pagos : [];
+  const total = Number(v.total) || 0;
+  let cashPaid = 0;
+  let electronicPaid = 0;
+  let creditPaid = 0;
+  for (const p of pagos) {
+    const monto = Number(p.monto) || 0;
+    if (monto < 0) {
+      res.status(400).json({ error: 'Montos de pago negativos no permitidos.' });
+      return;
+    }
+    if (p.metodo === 'efectivo') cashPaid += monto;
+    else {
+      electronicPaid += monto;
+      if (p.metodo === 'cuenta_corriente') creditPaid += monto;
+    }
+  }
+  if (creditPaid > 0 && !v.cliente_id) {
+    res.status(400).json({ error: 'Las ventas en cuenta corriente requieren seleccionar un cliente.' });
+    return;
+  }
+  if (electronicPaid > total + 0.01) {
+    res.status(400).json({ error: 'Los pagos electrónicos no pueden superar el total de la venta.' });
+    return;
+  }
+  if (cashPaid + electronicPaid + 0.01 < total) {
+    res.status(400).json({ error: 'La suma de los pagos es menor al total de la venta.' });
+    return;
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    // Lock transaccional por client_tx_id para garantizar idempotencia ante peticiones simultáneas
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [String(v.client_tx_id)]);
+
+    const existing = await client.query('SELECT id FROM ventas WHERE client_tx_id = $1', [v.client_tx_id]);
+    if (existing.rows.length > 0) {
+      await client.query('COMMIT');
+      res.json({ status: 'already_synced', venta_id: existing.rows[0].id });
+      return;
+    }
+
+    await client.query(
+      `INSERT INTO cajas (nombre, device_id, estado_conexion, ultima_sincronizacion)
+       VALUES ($1, $2, 'online', now())
+       ON CONFLICT (device_id) DO UPDATE SET estado_conexion = 'online', ultima_sincronizacion = now()`,
+      [`Caja ${v.device_id}`, v.device_id]
+    );
+
+    const { rows: ventaRows } = await client.query(
+      `INSERT INTO ventas (id, client_tx_id, numero_comprobante, sesion_caja_id, cliente_id, device_id, usuario_nombre, subtotal, descuento_total, total, costo_total, vuelto_entregado, estado, creado_en_cliente)
+       VALUES (COALESCE($1::uuid, gen_random_uuid()), $2, $3, $4, $5::uuid, $6, $7, $8, $9, $10, $11, $12, COALESCE($13, 'completed'), COALESCE($14::timestamptz, now()))
+       ON CONFLICT (client_tx_id) DO NOTHING
+       RETURNING id`,
+      [
+        v.id || null,
+        v.client_tx_id,
+        v.numero_comprobante,
+        v.sesion_caja_id || null,
+        v.cliente_id || null,
+        v.device_id,
+        v.usuario_nombre,
+        v.subtotal,
+        v.descuento_total || 0,
+        v.total,
+        v.costo_total || 0,
+        v.vuelto_entregado || 0,
+        v.estado || 'completed',
+        v.creado_en_cliente,
+      ]
+    );
+    if (ventaRows.length === 0) {
+      const again = await client.query('SELECT id FROM ventas WHERE client_tx_id = $1', [v.client_tx_id]);
+      await client.query('COMMIT');
+      res.json({ status: 'already_synced', venta_id: again.rows[0]?.id });
+      return;
+    }
+    const ventaId = ventaRows[0].id;
+
+    const stockConflicts: { producto_id: string; producto_nombre: string; stock_resultante: number }[] = [];
+
+    for (const item of v.items) {
+      await client.query(
+        `INSERT INTO venta_items (id, venta_id, producto_id, producto_nombre, cantidad, precio_unitario, costo_unitario, descuento, subtotal)
+         VALUES (COALESCE($1::uuid, gen_random_uuid()), $2, $3, $4, $5, $6, $7, $8, $9)`,
+        [item.id || null, ventaId, item.producto_id, item.producto_nombre, item.cantidad, item.precio_unitario, item.costo_unitario || 0, item.descuento || 0, item.subtotal]
+      );
+
+      if (!v.allow_negative_stock) {
+        const { rows: prodRows } = await client.query(
+          'SELECT stock_actual FROM productos WHERE id = $1::uuid',
+          [item.producto_id]
+        );
+        if (prodRows.length > 0 && Number(prodRows[0].stock_actual) < 0) {
+          stockConflicts.push({
+            producto_id: item.producto_id,
+            producto_nombre: item.producto_nombre,
+            stock_resultante: Number(prodRows[0].stock_actual),
+          });
+        }
+      }
+    }
+
+    for (const pago of pagos) {
+      await client.query(
+        `INSERT INTO venta_pagos (venta_id, metodo, monto) VALUES ($1, $2, $3)`,
+        [ventaId, pago.metodo, pago.monto]
+      );
+    }
+
+    let creditConflict: Record<string, unknown> | null = null;
+    if (creditPaid > 0 && v.cliente_id) {
+      const { rows: cliRows } = await client.query(
+        'SELECT id, nombre, saldo_actual, limite_credito, activo FROM clientes WHERE id = $1::uuid FOR UPDATE',
+        [v.cliente_id]
+      );
+      if (cliRows.length > 0) {
+        const cli = cliRows[0];
+        const prevBal = Number(cli.saldo_actual) || 0;
+        const newBal = Number((prevBal + creditPaid).toFixed(2));
+        const limit = Number(cli.limite_credito) || 0;
+        if (!cli.activo || newBal > limit + 0.01) {
+          creditConflict = {
+            cliente_id: cli.id,
+            cliente_nombre: cli.nombre,
+            saldo_resultante: newBal,
+            limite_credito: limit,
+            activo: cli.activo,
+          };
+        }
+        const { rows: ccIns } = await client.query(
+          `INSERT INTO movimientos_cuenta_corriente (client_tx_id, cliente_id, tipo, monto, saldo_anterior, saldo_nuevo, metodo_pago, venta_id, sesion_caja_id, motivo, device_id, usuario_nombre, creado_en_cliente)
+           VALUES ($1, $2::uuid, 'charge', $3, $4, $5, 'cuenta_corriente', $6::uuid, $7::uuid, $8, $9, $10, COALESCE($11::timestamptz, now()))
+           ON CONFLICT (client_tx_id) DO NOTHING
+           RETURNING id`,
+          [
+            `${v.client_tx_id}_cc_charge`,
+            cli.id,
+            creditPaid,
+            prevBal,
+            newBal,
+            ventaId,
+            v.sesion_caja_id || null,
+            `Venta en cuenta corriente ${v.numero_comprobante}`,
+            v.device_id || '',
+            v.usuario_nombre || 'Cajero',
+            v.creado_en_cliente || null,
+          ]
+        );
+        if (ccIns.length > 0) {
+          await client.query(
+            'UPDATE clientes SET saldo_actual = $1, version = version + 1, actualizado_en = now() WHERE id = $2::uuid',
+            [newBal, cli.id]
+          );
+        }
+      }
+    }
+
+    await client.query('COMMIT');
+    if (creditConflict) {
+      res.json({ status: 'synced_with_credit_conflict', venta_id: ventaId, credit_conflict: creditConflict, conflicts: stockConflicts });
+      return;
+    }
+    if (stockConflicts.length > 0) {
+      res.json({ status: 'synced_with_stock_conflict', venta_id: ventaId, conflicts: stockConflicts });
+      return;
+    }
+    res.json({ status: 'synced', venta_id: ventaId });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    res.status(500).json({ error: (err as Error).message });
+  } finally {
+    client.release();
+  }
+});
+
+// 5. ENDPOINTS IDEMPOTENTES PARA ANULACIONES, INVENTARIO, CAJA, AUDITORÍA Y CONFIGURACIÓN
+router.post('/rpc/sync_venta_anulacion', requireAuth, requireRoles('admin', 'encargado'), async (req, res) => {
+  const { client_tx_id, estado, motivo_anulacion } = req.body || {};
+  if (!client_tx_id || !['voided', 'returned'].includes(estado)) {
+    res.status(400).json({ error: 'Datos de anulación/devolución inválidos.' });
+    return;
+  }
+  await pool.query(
+    `UPDATE ventas SET estado = $1, motivo_anulacion = $2 WHERE client_tx_id = $3`,
+    [estado, String(motivo_anulacion || ''), client_tx_id]
+  );
+  res.json({ status: 'synced' });
+});
+
+router.post('/rpc/sync_devolucion_parcial', requireAuth, requireRoles('admin', 'encargado'), async (req, res) => {
+  const r = req.body || {};
+  const motivo = String(r.motivo || '').trim();
+  if (!r.client_tx_id || !r.venta_id || !motivo || !Array.isArray(r.items) || r.items.length === 0) {
+    res.status(400).json({ error: 'Datos de devolución parcial inválidos (client_tx_id, venta_id, motivo e ítems obligatorios).' });
+    return;
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    // Lock por client_tx_id para idempotencia
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [String(r.client_tx_id)]);
+
+    const existingRet = await client.query('SELECT id FROM devoluciones_venta WHERE client_tx_id = $1', [r.client_tx_id]);
+    if (existingRet.rows.length > 0) {
+      await client.query('COMMIT');
+      res.json({ status: 'already_synced', devolucion_id: existingRet.rows[0].id });
+      return;
+    }
+
+    // Bloqueo transaccional de la venta para evitar devoluciones simultáneas que superen la cantidad vendida
+    const { rows: ventaRows } = await client.query(
+      'SELECT id, numero_comprobante, cliente_id, estado, subtotal, descuento_total, total FROM ventas WHERE id = $1::uuid FOR UPDATE',
+      [r.venta_id]
+    );
+    if (ventaRows.length === 0) {
+      await client.query('ROLLBACK');
+      res.status(404).json({ error: 'Venta no encontrada en el servidor.' });
+      return;
+    }
+    const venta = ventaRows[0];
+    if (venta.estado === 'voided') {
+      await client.query('ROLLBACK');
+      res.status(409).json({ error: 'No se puede devolver una venta anulada.' });
+      return;
+    }
+
+    const { rows: soldItems } = await client.query(
+      'SELECT * FROM venta_items WHERE venta_id = $1::uuid FOR UPDATE',
+      [venta.id]
+    );
+    const soldByItemId = new Map(soldItems.map((it) => [it.id, it]));
+
+    const { rows: prevRetRows } = await client.query(
+      'SELECT venta_item_id, COALESCE(SUM(cantidad), 0) AS devuelto FROM devolucion_items WHERE venta_id = $1::uuid GROUP BY venta_item_id',
+      [venta.id]
+    );
+    const returnedByItemId = new Map<string, number>();
+    for (const row of prevRetRows) {
+      returnedByItemId.set(row.venta_item_id, Number(row.devuelto) || 0);
+    }
+
+    const grossSubtotal = soldItems.reduce((acc, it) => acc + Math.max(0, Number(it.cantidad) * Number(it.precio_unitario) - Number(it.descuento || 0)), 0);
+    const globalDiscount = Math.max(0, grossSubtotal - Number(venta.total || 0));
+
+    let totalRefund = 0;
+    const validatedItems: Array<{
+      sale_item_id: string;
+      producto_id: string;
+      producto_nombre: string;
+      cantidad: number;
+      precio_unitario: number;
+      costo_unitario: number;
+      descuento_original: number;
+      monto_reintegro: number;
+    }> = [];
+
+    for (const reqItem of r.items) {
+      const qty = Number(reqItem.cantidad);
+      if (!reqItem.sale_item_id || !Number.isFinite(qty) || qty <= 0) {
+        await client.query('ROLLBACK');
+        res.status(400).json({ error: 'Cada ítem debe incluir sale_item_id y cantidad > 0.' });
+        return;
+      }
+      const sold = soldByItemId.get(reqItem.sale_item_id);
+      if (!sold || (reqItem.producto_id && sold.producto_id !== reqItem.producto_id)) {
+        await client.query('ROLLBACK');
+        res.status(400).json({ error: `Ítem ${reqItem.sale_item_id} no pertenece a la venta.` });
+        return;
+      }
+      const alreadyReturned = returnedByItemId.get(sold.id) || 0;
+      const available = Number((Number(sold.cantidad) - alreadyReturned).toFixed(3));
+      if (qty > available + 0.0001) {
+        await client.query('ROLLBACK');
+        res.status(409).json({
+          error: `Cantidad a devolver (${qty}) supera el saldo disponible (${available}) para ${sold.producto_nombre}.`,
+        });
+        return;
+      }
+      returnedByItemId.set(sold.id, Number((alreadyReturned + qty).toFixed(3)));
+
+      const soldQty = Number(sold.cantidad) || 1;
+      const itemDisc = Number(sold.descuento || 0);
+      const itemNetLine = Math.max(0, soldQty * Number(sold.precio_unitario) - itemDisc);
+      const itemGlobalShare = grossSubtotal > 0 ? (itemNetLine / grossSubtotal) * globalDiscount : 0;
+      const effectiveLineNet = Math.max(0, itemNetLine - itemGlobalShare);
+      const refundAmount = Number(((effectiveLineNet / soldQty) * qty).toFixed(2));
+      totalRefund = Number((totalRefund + refundAmount).toFixed(2));
+
+      validatedItems.push({
+        sale_item_id: sold.id,
+        producto_id: sold.producto_id,
+        producto_nombre: sold.producto_nombre,
+        cantidad: qty,
+        precio_unitario: Number(sold.precio_unitario),
+        costo_unitario: Number(sold.costo_unitario || 0),
+        descuento_original: itemDisc,
+        monto_reintegro: refundAmount,
+      });
+    }
+
+    // Calcular cuánto de la venta fue en cuenta corriente y cuánto ya se acreditó en devoluciones previas
+    const { rows: pagoCcRows } = await client.query(
+      `SELECT COALESCE(SUM(monto), 0) AS cc_paid FROM venta_pagos WHERE venta_id = $1::uuid AND metodo = 'cuenta_corriente'`,
+      [venta.id]
+    );
+    const { rows: prevCcRetRows } = await client.query(
+      `SELECT COALESCE(SUM(monto_cta_cte), 0) AS cc_ret FROM devoluciones_venta WHERE venta_id = $1::uuid`,
+      [venta.id]
+    );
+    const ccPaidOnSale = Number(pagoCcRows[0]?.cc_paid || 0);
+    const alreadyCredited = Number(prevCcRetRows[0]?.cc_ret || 0);
+    const remainingCreditDebt = Math.max(0, Number((ccPaidOnSale - alreadyCredited).toFixed(2)));
+    const creditRefund = Math.min(totalRefund, remainingCreditDebt);
+    const cashOrOtherRefund = Number((totalRefund - creditRefund).toFixed(2));
+
+    const { rows: retRows } = await client.query(
+      `INSERT INTO devoluciones_venta (id, client_tx_id, venta_id, device_id, usuario_nombre, motivo, monto_total, monto_cta_cte, monto_efectivo_otro, creado_en_cliente)
+       VALUES (COALESCE($1::uuid, gen_random_uuid()), $2, $3::uuid, $4, $5, $6, $7, $8, $9, COALESCE($10::timestamptz, now()))
+       ON CONFLICT (client_tx_id) DO NOTHING
+       RETURNING id`,
+      [
+        r.id || null,
+        r.client_tx_id,
+        venta.id,
+        r.device_id || '',
+        r.usuario_nombre || 'Encargado',
+        motivo,
+        totalRefund,
+        creditRefund,
+        cashOrOtherRefund,
+        r.creado_en_cliente || null,
+      ]
+    );
+
+    if (retRows.length === 0) {
+      const again = await client.query('SELECT id FROM devoluciones_venta WHERE client_tx_id = $1', [r.client_tx_id]);
+      await client.query('COMMIT');
+      res.json({ status: 'already_synced', devolucion_id: again.rows[0]?.id });
+      return;
+    }
+    const devolucionId = retRows[0].id;
+
+    for (const item of validatedItems) {
+      await client.query(
+        `INSERT INTO devolucion_items (devolucion_id, venta_item_id, venta_id, producto_id, producto_nombre, cantidad, precio_unitario, costo_unitario, descuento_original, monto_reintegro)
+         VALUES ($1, $2::uuid, $3::uuid, $4::uuid, $5, $6, $7, $8, $9, $10)`,
+        [
+          devolucionId,
+          item.sale_item_id,
+          venta.id,
+          item.producto_id,
+          item.producto_nombre,
+          item.cantidad,
+          item.precio_unitario,
+          item.costo_unitario,
+          item.descuento_original,
+          item.monto_reintegro,
+        ]
+      );
+
+      // Movimiento compensatorio idempotente; actualiza stock solo si el movimiento fue insertado
+      const { rows: prodRows } = await client.query(
+        'SELECT stock_actual FROM productos WHERE id = $1::uuid FOR UPDATE',
+        [item.producto_id]
+      );
+      if (prodRows.length > 0) {
+        const prevStock = Number(prodRows[0].stock_actual);
+        const newStock = Number((prevStock + item.cantidad).toFixed(3));
+        const movClientTxId = `${r.client_tx_id}_ret_${item.sale_item_id}`;
+        const { rows: movIns } = await client.query(
+          `INSERT INTO movimientos_inventario (client_tx_id, producto_id, tipo, cantidad_delta, stock_anterior, stock_nuevo, costo_unitario, motivo, usuario_nombre, autorizado_negativo)
+           VALUES ($1, $2::uuid, 'return', $3, $4, $5, $6, $7, $8, false)
+           ON CONFLICT (client_tx_id) DO NOTHING
+           RETURNING id`,
+          [
+            movClientTxId,
+            item.producto_id,
+            item.cantidad,
+            prevStock,
+            newStock,
+            item.costo_unitario,
+            `Devolución ${venta.numero_comprobante}: ${motivo}`,
+            r.usuario_nombre || 'Encargado',
+          ]
+        );
+        if (movIns.length > 0) {
+          await client.query(
+            'UPDATE productos SET stock_actual = $1, actualizado_en = now(), version = version + 1 WHERE id = $2::uuid',
+            [newStock, item.producto_id]
+          );
+        }
+      }
+    }
+
+    await client.query(
+      `INSERT INTO auditoria (client_tx_id, accion, entidad, entidad_id, detalle, usuario_nombre)
+       VALUES ($1, 'DEVOLUCION_PARCIAL_VENTA', 'sale', $2, $3::jsonb, $4)
+       ON CONFLICT (client_tx_id) DO NOTHING`,
+      [
+        `${r.client_tx_id}_audit`,
+        venta.id,
+        JSON.stringify({
+          numero_comprobante: venta.numero_comprobante,
+          devolucion_id: devolucionId,
+          motivo,
+          monto_total: totalRefund,
+          items: validatedItems,
+        }),
+        r.usuario_nombre || 'Encargado',
+      ]
+    );
+
+    if (creditRefund > 0 && venta.cliente_id) {
+      const { rows: cliRows } = await client.query(
+        'SELECT id, saldo_actual FROM clientes WHERE id = $1::uuid FOR UPDATE',
+        [venta.cliente_id]
+      );
+      if (cliRows.length > 0) {
+        const prevBal = Number(cliRows[0].saldo_actual) || 0;
+        const newBal = Number((prevBal - creditRefund).toFixed(2));
+        const { rows: ccIns } = await client.query(
+          `INSERT INTO movimientos_cuenta_corriente (client_tx_id, cliente_id, tipo, monto, saldo_anterior, saldo_nuevo, metodo_pago, venta_id, devolucion_id, motivo, device_id, usuario_nombre)
+           VALUES ($1, $2::uuid, 'credit_return', $3, $4, $5, 'cuenta_corriente', $6::uuid, $7::uuid, $8, $9, $10)
+           ON CONFLICT (client_tx_id) DO NOTHING
+           RETURNING id`,
+          [
+            `${r.client_tx_id}_cc_ret`,
+            venta.cliente_id,
+            creditRefund,
+            prevBal,
+            newBal,
+            venta.id,
+            devolucionId,
+            `Devolución sobre venta fiada ${venta.numero_comprobante}: ${motivo}`,
+            r.device_id || '',
+            r.usuario_nombre || 'Encargado',
+          ]
+        );
+        if (ccIns.length > 0) {
+          await client.query(
+            'UPDATE clientes SET saldo_actual = $1, version = version + 1, actualizado_en = now() WHERE id = $2::uuid',
+            [newBal, venta.cliente_id]
+          );
+        }
+      }
+    }
+
+    const allReturned = soldItems.every((it) => (returnedByItemId.get(it.id) || 0) >= Number(it.cantidad) - 0.0001);
+    if (allReturned) {
+      await client.query(`UPDATE ventas SET estado = 'returned' WHERE id = $1::uuid`, [venta.id]);
+    }
+
+    await client.query('COMMIT');
+    res.json({
+      status: 'synced',
+      devolucion_id: devolucionId,
+      monto_total: totalRefund,
+      monto_cta_cte: creditRefund,
+      monto_efectivo_otro: cashOrOtherRefund,
+      fully_returned: allReturned,
+    });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    res.status(500).json({ error: (err as Error).message });
+  } finally {
+    client.release();
+  }
+});
+
+router.post('/inventario/movimientos', requireAuth, requireRoles('admin', 'encargado', 'repositor'), async (req, res) => {
+  const m = req.body || {};
+  if (!m.client_tx_id || !m.producto_id) {
+    res.status(400).json({ error: 'Movimiento de inventario inválido.' });
+    return;
+  }
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [String(m.client_tx_id)]);
+
+    const { rows: inserted } = await client.query(
+      `INSERT INTO movimientos_inventario (id, client_tx_id, producto_id, tipo, cantidad_delta, stock_anterior, stock_nuevo, costo_unitario, motivo, usuario_nombre, autorizado_negativo, creado_en)
+       VALUES (COALESCE($1::uuid, gen_random_uuid()), $2, $3, $4, $5, $6, $7, $8, $9, $10, COALESCE($11, false), COALESCE($12::timestamptz, now()))
+       ON CONFLICT (client_tx_id) DO NOTHING
+       RETURNING id`,
+      [
+        m.id || null,
+        m.client_tx_id,
+        m.producto_id,
+        m.tipo,
+        Number(m.cantidad_delta) || 0,
+        Number(m.stock_anterior) || 0,
+        Number(m.stock_nuevo) || 0,
+        m.costo_unitario,
+        m.motivo || '',
+        m.usuario_nombre || 'Sistema',
+        m.autorizado_negativo,
+        m.creado_en,
+      ]
+    );
+
+    if (inserted.length > 0 && m.tipo !== 'sale') {
+      await client.query(
+        `UPDATE productos
+         SET stock_actual = stock_actual + $1,
+             precio_costo = COALESCE(NULLIF($2::numeric, 0), precio_costo),
+             actualizado_en = now(),
+             version = version + 1
+         WHERE id = $3::uuid`,
+        [Number(m.cantidad_delta) || 0, m.costo_unitario || 0, m.producto_id]
+      );
+    }
+
+    await client.query('COMMIT');
+    res.json({ status: inserted.length > 0 ? 'synced' : 'already_synced' });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    res.status(500).json({ error: (err as Error).message });
+  } finally {
+    client.release();
+  }
+});
+
+router.post('/caja/sesiones', requireAuth, requireRoles('admin', 'encargado', 'cajero'), async (req, res) => {
+  const s = req.body || {};
+  if (!s.client_tx_id) {
+    res.status(400).json({ error: 'Sesión de caja inválida.' });
+    return;
+  }
+  await pool.query(
+    `INSERT INTO sesiones_caja (id, client_tx_id, usuario_apertura, abierta_en, monto_inicial, usuario_cierre, cerrada_en, efectivo_esperado, efectivo_contado, diferencia, estado, notas, device_id, resumen_cierre)
+     VALUES (COALESCE($1::uuid, gen_random_uuid()), $2, $3, COALESCE($4::timestamptz, now()), $5, $6, $7::timestamptz, $8, $9, $10, $11, $12, $13, $14::jsonb)
+     ON CONFLICT (id) DO UPDATE SET
+       usuario_cierre = EXCLUDED.usuario_cierre,
+       cerrada_en = EXCLUDED.cerrada_en,
+       efectivo_esperado = EXCLUDED.efectivo_esperado,
+       efectivo_contado = EXCLUDED.efectivo_contado,
+       diferencia = EXCLUDED.diferencia,
+       estado = EXCLUDED.estado,
+       notas = EXCLUDED.notas,
+       device_id = COALESCE(sesiones_caja.device_id, EXCLUDED.device_id),
+       resumen_cierre = COALESCE(EXCLUDED.resumen_cierre, sesiones_caja.resumen_cierre)`,
+    [
+      s.id || null,
+      s.client_tx_id,
+      s.usuario_apertura,
+      s.abierta_en,
+      s.monto_inicial || 0,
+      s.usuario_cierre,
+      s.cerrada_en,
+      s.efectivo_esperado,
+      s.efectivo_contado,
+      s.diferencia,
+      s.estado || 'open',
+      s.notas || '',
+      s.device_id || null,
+      s.resumen_cierre ? JSON.stringify(s.resumen_cierre) : null,
+    ]
+  );
+  res.json({ status: 'synced' });
+});
+
+router.post('/caja/movimientos', requireAuth, requireRoles('admin', 'encargado', 'cajero'), async (req, res) => {
+  const cm = req.body || {};
+  if (!cm.client_tx_id || !cm.sesion_id) {
+    res.status(400).json({ error: 'Movimiento de caja inválido.' });
+    return;
+  }
+  await pool.query(
+    `INSERT INTO auditoria (client_tx_id, accion, entidad, entidad_id, detalle, usuario_nombre, creado_en)
+     VALUES ($1, $2, 'cash_movement', $3, $4::jsonb, $5, COALESCE($6::timestamptz, now()))
+     ON CONFLICT (client_tx_id) DO NOTHING`,
+    [
+      cm.client_tx_id,
+      `CAJA_${String(cm.tipo || 'MOV').toUpperCase()}`,
+      cm.sesion_id,
+      JSON.stringify({ monto: cm.monto, metodo: cm.metodo_pago, motivo: cm.motivo }),
+      cm.usuario_nombre || 'Cajero',
+      cm.creado_en,
+    ]
+  );
+  res.json({ status: 'synced' });
+});
+
+router.post('/auditoria', requireAuth, async (req, res) => {
+  const a = req.body || {};
+  if (!a.client_tx_id) {
+    res.status(400).json({ error: 'Registro de auditoría inválido.' });
+    return;
+  }
+  await pool.query(
+    `INSERT INTO auditoria (id, client_tx_id, accion, entidad, entidad_id, detalle, device_id, usuario_nombre, creado_en)
+     VALUES (COALESCE($1::uuid, gen_random_uuid()), $2, $3, $4, $5, COALESCE($6::jsonb, '{}'::jsonb), $7, $8, COALESCE($9::timestamptz, now()))
+     ON CONFLICT (client_tx_id) DO NOTHING`,
+    [
+      a.id || null,
+      a.client_tx_id,
+      a.accion,
+      a.entidad,
+      a.entidad_id || '',
+      JSON.stringify(a.detalle || {}),
+      a.device_id || '',
+      a.usuario_nombre || 'Sistema',
+      a.creado_en,
+    ]
+  );
+  res.json({ status: 'synced' });
+});
+
+router.post('/configuracion', requireAuth, requireRoles('admin'), async (req, res) => {
+  const st = req.body || {};
+  await pool.query(
+    `INSERT INTO configuracion_comercio (id, datos, actualizado_en)
+     VALUES ('default', $1::jsonb, now())
+     ON CONFLICT (id) DO UPDATE SET datos = EXCLUDED.datos, actualizado_en = now()`,
+    [JSON.stringify(st)]
+  );
+  res.json({ status: 'synced' });
+});
+
+// 6. STUDIO: SIMULADOR VISUAL DE PERMISOS (RLS)
+router.post('/studio/simulate-rls', requireAuth, requireRoles('admin', 'auditor'), async (req, res) => {
+  const { role, action } = req.body as { role: PosRole; action: string };
+  if (!VALID_ROLES.includes(role)) {
+    res.status(400).json({ error: 'Rol inválido' });
+    return;
+  }
+  const perms = ROLE_MATRIX[role];
+
+  if (action === 'read_products') {
+    const { rows } = await pool.query('SELECT id, nombre, precio_costo, precio_venta, stock_actual FROM productos LIMIT 5');
+    return res.json({
+      role,
+      allowed: true,
+      note: perms.canReadCostPrice
+        ? 'Acceso completo: puede ver precio_costo y precio_venta.'
+        : 'Acceso restringido: precio_costo ocultado automáticamente para este rol.',
+      preview: perms.canReadCostPrice ? rows : rows.map((r) => ({ ...r, precio_costo: '[OCULTO]' })),
+    });
+  }
+
+  if (action === 'delete_sale') {
+    return res.json({
+      role,
+      allowed: perms.canVoidOrDeleteSales,
+      note: perms.canVoidOrDeleteSales
+        ? 'Permitido anular (nunca borrar físicamente) dejando registro en auditoría.'
+        : 'BLOQUEADO: Este rol no puede anular ni eliminar ventas confirmadas.',
+    });
+  }
+
+  return res.json({ role, permissions: perms });
+});
+
+// 7. STUDIO: MONITOR DE SALUD, CAJAS Y STOCK BAJO
+router.get('/studio/health', requireAuth, async (_req, res) => {
+  const [cajas, lowStock, dbStats] = await Promise.all([
+    pool.query('SELECT * FROM cajas ORDER BY ultima_sincronizacion DESC NULLS LAST'),
+    pool.query('SELECT id, nombre, stock_actual, stock_minimo FROM productos WHERE activo = true AND stock_actual <= stock_minimo'),
+    pool.query(`SELECT count(*)::int AS active_connections FROM pg_stat_activity WHERE datname = current_database()`),
+  ]);
+
+  res.json({
+    status: 'healthy',
+    active_connections: dbStats.rows[0]?.active_connections || 0,
+    cajas: cajas.rows,
+    low_stock_alerts: lowStock.rows,
+    timestamp: new Date().toISOString(),
+  });
+});
+
+// 8. STUDIO: RESPALDOS AUTOMÁTICOS Y DESCARGA DESDE MINIO
+router.get('/studio/backups', requireAuth, requireRoles('admin', 'auditor'), async (_req, res) => {
+  if (!fs.existsSync(BACKUP_DIR)) {
+    return res.json([]);
+  }
+  const files = fs
+    .readdirSync(BACKUP_DIR)
+    .filter((f) => f.endsWith('.dump.gz'))
+    .map((f) => {
+      const stat = fs.statSync(path.join(BACKUP_DIR, f));
+      return { name: f, size_bytes: stat.size, created_at: stat.mtime.toISOString() };
+    })
+    .sort((a, b) => b.created_at.localeCompare(a.created_at));
+  res.json(files);
+});
+
+router.get('/studio/backups/:filename/download', requireAuth, requireRoles('admin', 'auditor'), async (req, res) => {
+  const safeName = path.basename(req.params.filename);
+  const fullPath = path.join(BACKUP_DIR, safeName);
+  if (!fs.existsSync(fullPath)) {
+    res.status(404).json({ error: 'Respaldo no encontrado' });
+    return;
+  }
+  const buf = fs.readFileSync(fullPath);
+  const key = `backups/${safeName}`;
+  await uploadObject(key, buf, 'application/gzip');
+  const url = await getSignedDownloadUrl(key);
+  res.json({ download_url: url, filename: safeName });
+});
+
+// 9. CREAR EMPLEADO CON PIN NUMÉRICO
+router.post('/studio/users', requireAuth, requireRoles('admin'), async (req, res) => {
+  const { nombre_completo, email, password, pin, rol } = req.body || {};
+  if (!nombre_completo || !email || !password || String(password).length < 8) {
+    res.status(400).json({ error: 'Nombre, email y contraseña (mín. 8 caracteres) son obligatorios.' });
+    return;
+  }
+  const safeRole: PosRole = VALID_ROLES.includes(rol) ? rol : 'cajero';
+  const passHash = await hashSecretAsync(String(password));
+  const pinHash = pin ? await hashSecretAsync(String(pin)) : null;
+
+  const { rows } = await pool.query(
+    `INSERT INTO perfiles_usuario (sucursal_id, nombre_completo, email, password_hash, pin_hash, rol)
+     VALUES ('00000000-0000-0000-0000-000000000001', $1, $2, $3, $4, $5)
+     RETURNING id, nombre_completo, email, rol`,
+    [String(nombre_completo).trim(), String(email).trim().toLowerCase(), passHash, pinHash, safeRole]
+  );
+  res.json(rows[0]);
+});
+
+// 10. FASE 5: PROVEEDORES, COMPRAS, CLIENTES Y CUENTAS CORRIENTES
+router.get('/proveedores', requireAuth, async (_req, res) => {
+  const { rows } = await pool.query('SELECT * FROM proveedores ORDER BY nombre ASC');
+  res.json(rows);
+});
+
+router.post('/proveedores', requireAuth, requireRoles('admin', 'encargado'), async (req, res) => {
+  const p = req.body || {};
+  if (!p.nombre || !String(p.nombre).trim()) {
+    res.status(400).json({ error: 'El nombre del proveedor es obligatorio.' });
+    return;
+  }
+  // Nunca sobrescribir saldo_actual en actualizaciones generales de proveedor
+  const { rows } = await pool.query(
+    `INSERT INTO proveedores (id, nombre, cuit, telefono, email, direccion, notas, activo, version)
+     VALUES (COALESCE($1::uuid, gen_random_uuid()), $2, $3, $4, $5, $6, $7, COALESCE($8, true), 1)
+     ON CONFLICT (id) DO UPDATE SET
+       nombre = EXCLUDED.nombre,
+       cuit = EXCLUDED.cuit,
+       telefono = EXCLUDED.telefono,
+       email = EXCLUDED.email,
+       direccion = EXCLUDED.direccion,
+       notas = EXCLUDED.notas,
+       activo = EXCLUDED.activo,
+       version = proveedores.version + 1,
+       actualizado_en = now()
+     RETURNING *`,
+    [
+      p.id || null,
+      String(p.nombre).trim(),
+      p.cuit || '',
+      p.telefono || '',
+      p.email || '',
+      p.direccion || '',
+      p.notas || '',
+      p.activo ?? true,
+    ]
+  );
+  res.json(rows[0]);
+});
+
+router.post('/rpc/sync_compra', requireAuth, requireRoles('admin', 'encargado'), async (req, res) => {
+  const c = req.body || {};
+  if (!c.client_tx_id || !Array.isArray(c.items) || c.items.length === 0) {
+    res.status(400).json({ error: 'Compra inválida o sin ítems.' });
+    return;
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [String(c.client_tx_id)]);
+
+    const existing = await client.query('SELECT id FROM compras WHERE client_tx_id = $1', [c.client_tx_id]);
+    if (existing.rows.length > 0) {
+      await client.query('COMMIT');
+      res.json({ status: 'already_synced', compra_id: existing.rows[0].id });
+      return;
+    }
+
+    const total = Number(c.total) || 0;
+    const initialPay = Math.max(0, Math.min(total, Number(c.monto_pagado_inicial) || 0));
+
+    const { rows: compraRows } = await client.query(
+      `INSERT INTO compras (id, client_tx_id, proveedor_id, proveedor_nombre, numero_comprobante, total, monto_pagado_inicial, metodo_pago_inicial, notas, device_id, usuario_nombre, creado_en_cliente)
+       VALUES (COALESCE($1::uuid, gen_random_uuid()), $2, $3::uuid, $4, $5, $6, $7, $8, $9, $10, $11, COALESCE($12::timestamptz, now()))
+       ON CONFLICT (client_tx_id) DO NOTHING
+       RETURNING id`,
+      [
+        c.id || null,
+        c.client_tx_id,
+        c.proveedor_id || null,
+        c.proveedor_nombre || 'Proveedor',
+        c.numero_comprobante || '',
+        total,
+        initialPay,
+        c.metodo_pago_inicial || 'efectivo',
+        c.notas || '',
+        c.device_id || '',
+        c.usuario_nombre || 'Admin',
+        c.creado_en_cliente || null,
+      ]
+    );
+    if (compraRows.length === 0) {
+      const again = await client.query('SELECT id FROM compras WHERE client_tx_id = $1', [c.client_tx_id]);
+      await client.query('COMMIT');
+      res.json({ status: 'already_synced', compra_id: again.rows[0]?.id });
+      return;
+    }
+    const compraId = compraRows[0].id;
+
+    for (const it of c.items) {
+      const qty = Number(it.cantidad) || 0;
+      const unitCost = Math.max(0, Number(it.costo_unitario) || 0);
+      if (qty <= 0) continue;
+
+      await client.query(
+        `INSERT INTO compra_items (id, compra_id, producto_id, producto_nombre, cantidad, costo_unitario, subtotal)
+         VALUES (COALESCE($1::uuid, gen_random_uuid()), $2::uuid, $3::uuid, $4, $5, $6, $7)`,
+        [it.id || null, compraId, it.producto_id, it.producto_nombre, qty, unitCost, Number((qty * unitCost).toFixed(2))]
+      );
+
+      const { rows: prodRows } = await client.query(
+        'SELECT stock_actual, precio_costo, precio_venta FROM productos WHERE id = $1::uuid FOR UPDATE',
+        [it.producto_id]
+      );
+      if (prodRows.length > 0) {
+        const curStock = Number(prodRows[0].stock_actual) || 0;
+        const curCost = Number(prodRows[0].precio_costo) || 0;
+        const salePrice = Number(prodRows[0].precio_venta) || 0;
+        const newStock = Number((curStock + qty).toFixed(3));
+        const newCost = curStock <= 0
+          ? Number((unitCost > 0 ? unitCost : curCost).toFixed(2))
+          : Number((((curStock * curCost) + (qty * unitCost)) / (curStock + qty)).toFixed(2));
+        const newMargin = salePrice > 0 ? Number((((salePrice - newCost) / salePrice) * 100).toFixed(2)) : 0;
+        const newMarkup = newCost > 0 ? Number((((salePrice - newCost) / newCost) * 100).toFixed(2)) : 0;
+
+        const movTxId = `${c.client_tx_id}_item_${it.id || it.producto_id}`;
+        const { rows: movIns } = await client.query(
+          `INSERT INTO movimientos_inventario (client_tx_id, producto_id, tipo, cantidad_delta, stock_anterior, stock_nuevo, costo_unitario, motivo, usuario_nombre, autorizado_negativo)
+           VALUES ($1, $2::uuid, 'purchase', $3, $4, $5, $6, $7, $8, false)
+           ON CONFLICT (client_tx_id) DO NOTHING
+           RETURNING id`,
+          [
+            movTxId,
+            it.producto_id,
+            qty,
+            curStock,
+            newStock,
+            unitCost,
+            `Compra ${c.numero_comprobante || compraId} - ${c.proveedor_nombre || ''}`.trim(),
+            c.usuario_nombre || 'Admin',
+          ]
+        );
+        if (movIns.length > 0) {
+          await client.query(
+            `UPDATE productos
+             SET stock_actual = $1,
+                 precio_costo = $2,
+                 margen_porcentaje = $3,
+                 recargo_porcentaje = $4,
+                 version = version + 1,
+                 actualizado_en = now()
+             WHERE id = $5::uuid`,
+            [newStock, newCost, newMargin, newMarkup, it.producto_id]
+          );
+        }
+      }
+    }
+
+    if (c.proveedor_id && total > 0) {
+      const { rows: provRows } = await client.query(
+        'SELECT saldo_actual FROM proveedores WHERE id = $1::uuid FOR UPDATE',
+        [c.proveedor_id]
+      );
+      if (provRows.length > 0) {
+        let runningBal = Number(provRows[0].saldo_actual) || 0;
+        const afterCharge = Number((runningBal + total).toFixed(2));
+        const { rows: chgIns } = await client.query(
+          `INSERT INTO movimientos_proveedor (client_tx_id, proveedor_id, tipo, monto, saldo_anterior, saldo_nuevo, metodo_pago, compra_id, motivo, device_id, usuario_nombre, creado_en_cliente)
+           VALUES ($1, $2::uuid, 'charge', $3, $4, $5, 'efectivo', $6::uuid, $7, $8, $9, COALESCE($10::timestamptz, now()))
+           ON CONFLICT (client_tx_id) DO NOTHING
+           RETURNING id`,
+          [
+            `${c.client_tx_id}_charge`,
+            c.proveedor_id,
+            total,
+            runningBal,
+            afterCharge,
+            compraId,
+            `Compra ${c.numero_comprobante || ''}`.trim(),
+            c.device_id || '',
+            c.usuario_nombre || 'Admin',
+            c.creado_en_cliente || null,
+          ]
+        );
+        if (chgIns.length > 0) runningBal = afterCharge;
+
+        if (initialPay > 0) {
+          const afterPay = Number((runningBal - initialPay).toFixed(2));
+          const { rows: payIns } = await client.query(
+            `INSERT INTO movimientos_proveedor (client_tx_id, proveedor_id, tipo, monto, saldo_anterior, saldo_nuevo, metodo_pago, compra_id, sesion_caja_id, motivo, device_id, usuario_nombre, creado_en_cliente)
+             VALUES ($1, $2::uuid, 'payment', $3, $4, $5, $6, $7::uuid, $8::uuid, $9, $10, $11, COALESCE($12::timestamptz, now()))
+             ON CONFLICT (client_tx_id) DO NOTHING
+             RETURNING id`,
+            [
+              `${c.client_tx_id}_init_pay`,
+              c.proveedor_id,
+              initialPay,
+              runningBal,
+              afterPay,
+              c.metodo_pago_inicial || 'efectivo',
+              compraId,
+              c.sesion_caja_id || null,
+              `Pago inicial compra ${c.numero_comprobante || ''}`.trim(),
+              c.device_id || '',
+              c.usuario_nombre || 'Admin',
+              c.creado_en_cliente || null,
+            ]
+          );
+          if (payIns.length > 0) runningBal = afterPay;
+        }
+
+        await client.query(
+          'UPDATE proveedores SET saldo_actual = $1, version = version + 1, actualizado_en = now() WHERE id = $2::uuid',
+          [runningBal, c.proveedor_id]
+        );
+      }
+    }
+
+    await client.query(
+      `INSERT INTO auditoria (client_tx_id, accion, entidad, entidad_id, detalle, usuario_nombre)
+       VALUES ($1, 'COMPRA_PROVEEDOR', 'purchase', $2, $3::jsonb, $4)
+       ON CONFLICT (client_tx_id) DO NOTHING`,
+      [
+        `${c.client_tx_id}_audit`,
+        compraId,
+        JSON.stringify({ proveedor_id: c.proveedor_id, total, initialPay, items: c.items.length }),
+        c.usuario_nombre || 'Admin',
+      ]
+    );
+
+    await client.query('COMMIT');
+    res.json({ status: 'synced', compra_id: compraId });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    res.status(500).json({ error: (err as Error).message });
+  } finally {
+    client.release();
+  }
+});
+
+router.post('/rpc/sync_pago_proveedor', requireAuth, requireRoles('admin', 'encargado'), async (req, res) => {
+  const m = req.body || {};
+  const monto = Number(m.monto) || 0;
+  if (!m.client_tx_id || !m.proveedor_id || monto <= 0) {
+    res.status(400).json({ error: 'Pago a proveedor inválido.' });
+    return;
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [String(m.client_tx_id)]);
+
+    const { rows: provRows } = await client.query(
+      'SELECT id, saldo_actual FROM proveedores WHERE id = $1::uuid FOR UPDATE',
+      [m.proveedor_id]
+    );
+    if (provRows.length === 0) {
+      await client.query('ROLLBACK');
+      res.status(404).json({ error: 'Proveedor no encontrado.' });
+      return;
+    }
+
+    const prevBal = Number(provRows[0].saldo_actual) || 0;
+    const newBal = Number((prevBal - monto).toFixed(2));
+    const { rows: ins } = await client.query(
+      `INSERT INTO movimientos_proveedor (id, client_tx_id, proveedor_id, tipo, monto, saldo_anterior, saldo_nuevo, metodo_pago, compra_id, sesion_caja_id, motivo, device_id, usuario_nombre, creado_en_cliente)
+       VALUES (COALESCE($1::uuid, gen_random_uuid()), $2, $3::uuid, 'payment', $4, $5, $6, $7, $8::uuid, $9::uuid, $10, $11, $12, COALESCE($13::timestamptz, now()))
+       ON CONFLICT (client_tx_id) DO NOTHING
+       RETURNING id`,
+      [
+        m.id || null,
+        m.client_tx_id,
+        m.proveedor_id,
+        monto,
+        prevBal,
+        newBal,
+        m.metodo_pago || 'efectivo',
+        m.compra_id || null,
+        m.sesion_caja_id || null,
+        m.motivo || 'Pago a proveedor',
+        m.device_id || '',
+        m.usuario_nombre || 'Admin',
+        m.creado_en_cliente || null,
+      ]
+    );
+
+    if (ins.length > 0) {
+      await client.query(
+        'UPDATE proveedores SET saldo_actual = $1, version = version + 1, actualizado_en = now() WHERE id = $2::uuid',
+        [newBal, m.proveedor_id]
+      );
+      await client.query(
+        `INSERT INTO auditoria (client_tx_id, accion, entidad, entidad_id, detalle, usuario_nombre)
+         VALUES ($1, 'PAGO_PROVEEDOR', 'supplier', $2, $3::jsonb, $4)
+         ON CONFLICT (client_tx_id) DO NOTHING`,
+        [`${m.client_tx_id}_audit`, m.proveedor_id, JSON.stringify({ monto, prevBal, newBal }), m.usuario_nombre || 'Admin']
+      );
+    }
+
+    await client.query('COMMIT');
+    res.json({ status: ins.length > 0 ? 'synced' : 'already_synced' });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    res.status(500).json({ error: (err as Error).message });
+  } finally {
+    client.release();
+  }
+});
+
+router.get('/clientes', requireAuth, async (_req, res) => {
+  const { rows } = await pool.query('SELECT * FROM clientes ORDER BY nombre ASC');
+  res.json(rows);
+});
+
+router.post('/clientes', requireAuth, requireRoles('admin', 'encargado'), async (req, res) => {
+  const c = req.body || {};
+  if (!c.nombre || !String(c.nombre).trim()) {
+    res.status(400).json({ error: 'El nombre del cliente es obligatorio.' });
+    return;
+  }
+  // Nunca sobrescribir saldo_actual en actualizaciones generales de cliente
+  const { rows } = await pool.query(
+    `INSERT INTO clientes (id, nombre, dni_cuit, telefono, email, direccion, limite_credito, notas, activo, version)
+     VALUES (COALESCE($1::uuid, gen_random_uuid()), $2, $3, $4, $5, $6, $7, $8, COALESCE($9, true), 1)
+     ON CONFLICT (id) DO UPDATE SET
+       nombre = EXCLUDED.nombre,
+       dni_cuit = EXCLUDED.dni_cuit,
+       telefono = EXCLUDED.telefono,
+       email = EXCLUDED.email,
+       direccion = EXCLUDED.direccion,
+       limite_credito = EXCLUDED.limite_credito,
+       notas = EXCLUDED.notas,
+       activo = EXCLUDED.activo,
+       version = clientes.version + 1,
+       actualizado_en = now()
+     RETURNING *`,
+    [
+      c.id || null,
+      String(c.nombre).trim(),
+      c.dni_cuit || '',
+      c.telefono || '',
+      c.email || '',
+      c.direccion || '',
+      Math.max(0, Number(c.limite_credito) || 0),
+      c.notas || '',
+      c.activo ?? true,
+    ]
+  );
+  res.json(rows[0]);
+});
+
+router.post('/rpc/sync_pago_cuenta_corriente', requireAuth, requireRoles('admin', 'encargado', 'cajero'), async (req, res) => {
+  const m = req.body || {};
+  const monto = Number(m.monto) || 0;
+  if (!m.client_tx_id || !m.cliente_id || monto <= 0) {
+    res.status(400).json({ error: 'Pago de cuenta corriente inválido.' });
+    return;
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [String(m.client_tx_id)]);
+
+    const { rows: cliRows } = await client.query(
+      'SELECT id, saldo_actual FROM clientes WHERE id = $1::uuid FOR UPDATE',
+      [m.cliente_id]
+    );
+    if (cliRows.length === 0) {
+      await client.query('ROLLBACK');
+      res.status(404).json({ error: 'Cliente no encontrado.' });
+      return;
+    }
+
+    const prevBal = Number(cliRows[0].saldo_actual) || 0;
+    const newBal = Number((prevBal - monto).toFixed(2));
+    const { rows: ins } = await client.query(
+      `INSERT INTO movimientos_cuenta_corriente (id, client_tx_id, cliente_id, tipo, monto, saldo_anterior, saldo_nuevo, metodo_pago, sesion_caja_id, motivo, device_id, usuario_nombre, creado_en_cliente)
+       VALUES (COALESCE($1::uuid, gen_random_uuid()), $2, $3::uuid, 'payment', $4, $5, $6, $7, $8::uuid, $9, $10, $11, COALESCE($12::timestamptz, now()))
+       ON CONFLICT (client_tx_id) DO NOTHING
+       RETURNING id`,
+      [
+        m.id || null,
+        m.client_tx_id,
+        m.cliente_id,
+        monto,
+        prevBal,
+        newBal,
+        m.metodo_pago || 'efectivo',
+        m.sesion_caja_id || null,
+        m.motivo || 'Pago de cuenta corriente',
+        m.device_id || '',
+        m.usuario_nombre || 'Cajero',
+        m.creado_en_cliente || null,
+      ]
+    );
+
+    if (ins.length > 0) {
+      await client.query(
+        'UPDATE clientes SET saldo_actual = $1, version = version + 1, actualizado_en = now() WHERE id = $2::uuid',
+        [newBal, m.cliente_id]
+      );
+      await client.query(
+        `INSERT INTO auditoria (client_tx_id, accion, entidad, entidad_id, detalle, usuario_nombre)
+         VALUES ($1, 'PAGO_CUENTA_CORRIENTE', 'customer', $2, $3::jsonb, $4)
+         ON CONFLICT (client_tx_id) DO NOTHING`,
+        [
+          `${m.client_tx_id}_audit`,
+          m.cliente_id,
+          JSON.stringify({ monto, prevBal, newBal, metodo_pago: m.metodo_pago || 'efectivo', sesion_caja_id: m.sesion_caja_id || null }),
+          m.usuario_nombre || 'Cajero',
+        ]
+      );
+    }
+
+    await client.query('COMMIT');
+    res.json({ status: ins.length > 0 ? 'synced' : 'already_synced' });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    res.status(500).json({ error: (err as Error).message });
+  } finally {
+    client.release();
+  }
+});
+
+// 11. FASE 6: INFORMES CONSOLIDADOS Y AUDITORÍA MULTI-TERMINAL
+router.get('/reportes/consolidado', requireAuth, requireRoles('admin', 'encargado', 'auditor'), async (req, res) => {
+  const user = (req as Request & { user: AuthUser }).user;
+  const perms = ROLE_MATRIX[user.rol];
+  const canSeeCost = Boolean(perms?.canReadCostPrice);
+
+  const desde = typeof req.query.desde === 'string' && req.query.desde.trim() ? `${req.query.desde.trim()}T00:00:00` : null;
+  const hasta = typeof req.query.hasta === 'string' && req.query.hasta.trim() ? `${req.query.hasta.trim()}T23:59:59.999` : null;
+
+  const [ventasRes, devRes, comprasRes, cajaRes, cajaMovRes, invRes, movProvRes, movCliRes] = await Promise.all([
+    pool.query(
+      `SELECT v.*,
+              COALESCE((SELECT json_agg(vi) FROM venta_items vi WHERE vi.venta_id = v.id), '[]'::json) AS items,
+              COALESCE((SELECT json_agg(vp) FROM venta_pagos vp WHERE vp.venta_id = v.id), '[]'::json) AS pagos
+       FROM ventas v
+       WHERE ($1::timestamptz IS NULL OR v.creado_en_cliente >= $1::timestamptz)
+         AND ($2::timestamptz IS NULL OR v.creado_en_cliente <= $2::timestamptz)
+       ORDER BY v.creado_en_cliente DESC`,
+      [desde, hasta]
+    ),
+    pool.query(
+      `SELECT d.*,
+              COALESCE((SELECT json_agg(di) FROM devolucion_items di WHERE di.devolucion_id = d.id), '[]'::json) AS items
+       FROM devoluciones_venta d
+       WHERE ($1::timestamptz IS NULL OR d.creado_en_cliente >= $1::timestamptz)
+         AND ($2::timestamptz IS NULL OR d.creado_en_cliente <= $2::timestamptz)
+       ORDER BY d.creado_en_cliente DESC`,
+      [desde, hasta]
+    ),
+    pool.query(
+      `SELECT c.*,
+              COALESCE((SELECT json_agg(ci) FROM compra_items ci WHERE ci.compra_id = c.id), '[]'::json) AS items
+       FROM compras c
+       WHERE ($1::timestamptz IS NULL OR c.creado_en_cliente >= $1::timestamptz)
+         AND ($2::timestamptz IS NULL OR c.creado_en_cliente <= $2::timestamptz)
+       ORDER BY c.creado_en_cliente DESC`,
+      [desde, hasta]
+    ),
+    pool.query(
+      `SELECT * FROM sesiones_caja
+       WHERE ($1::timestamptz IS NULL OR abierta_en >= $1::timestamptz)
+         AND ($2::timestamptz IS NULL OR abierta_en <= $2::timestamptz)
+       ORDER BY abierta_en DESC`,
+      [desde, hasta]
+    ),
+    pool.query(
+      `SELECT * FROM auditoria
+       WHERE entidad = 'cash_movement'
+         AND ($1::timestamptz IS NULL OR creado_en >= $1::timestamptz)
+         AND ($2::timestamptz IS NULL OR creado_en <= $2::timestamptz)
+       ORDER BY creado_en DESC`,
+      [desde, hasta]
+    ),
+    pool.query(
+      `SELECT m.*, p.nombre AS producto_nombre
+       FROM movimientos_inventario m
+       LEFT JOIN productos p ON p.id = m.producto_id
+       WHERE ($1::timestamptz IS NULL OR m.creado_en >= $1::timestamptz)
+         AND ($2::timestamptz IS NULL OR m.creado_en <= $2::timestamptz)
+       ORDER BY m.creado_en DESC`,
+      [desde, hasta]
+    ),
+    pool.query(
+      `SELECT * FROM movimientos_proveedor
+       WHERE ($1::timestamptz IS NULL OR creado_en_cliente >= $1::timestamptz)
+         AND ($2::timestamptz IS NULL OR creado_en_cliente <= $2::timestamptz)
+       ORDER BY creado_en_cliente DESC`,
+      [desde, hasta]
+    ),
+    pool.query(
+      `SELECT * FROM movimientos_cuenta_corriente
+       WHERE ($1::timestamptz IS NULL OR creado_en_cliente >= $1::timestamptz)
+         AND ($2::timestamptz IS NULL OR creado_en_cliente <= $2::timestamptz)
+       ORDER BY creado_en_cliente DESC`,
+      [desde, hasta]
+    ),
+  ]);
+
+  const ventas = canSeeCost
+    ? ventasRes.rows
+    : ventasRes.rows.map((v) => ({
+        ...v,
+        costo_total: null,
+        items: Array.isArray(v.items)
+          ? v.items.map((it: Record<string, unknown>) => ({ ...it, costo_unitario: null }))
+          : [],
+      }));
+
+  res.json({
+    ventas,
+    devoluciones: devRes.rows,
+    compras: canSeeCost ? comprasRes.rows : [],
+    sesiones_caja: cajaRes.rows,
+    movimientos_caja: cajaMovRes.rows,
+    movimientos_inventario: invRes.rows,
+    movimientos_proveedor: canSeeCost ? movProvRes.rows : [],
+    movimientos_cuenta_corriente: movCliRes.rows,
+  });
+});
+
+router.get('/auditoria', requireAuth, requireRoles('admin', 'encargado', 'auditor'), async (req, res) => {
+  const desde = typeof req.query.desde === 'string' && req.query.desde.trim() ? `${req.query.desde.trim()}T00:00:00` : null;
+  const hasta = typeof req.query.hasta === 'string' && req.query.hasta.trim() ? `${req.query.hasta.trim()}T23:59:59.999` : null;
+  const usuario = typeof req.query.usuario === 'string' && req.query.usuario.trim() ? req.query.usuario.trim() : null;
+  const deviceId = typeof req.query.device_id === 'string' && req.query.device_id.trim() ? req.query.device_id.trim() : null;
+  const entidad = typeof req.query.entidad === 'string' && req.query.entidad.trim() ? req.query.entidad.trim() : null;
+  const accion = typeof req.query.accion === 'string' && req.query.accion.trim() ? req.query.accion.trim() : null;
+
+  const { rows } = await pool.query(
+    `SELECT * FROM auditoria
+     WHERE ($1::timestamptz IS NULL OR creado_en >= $1::timestamptz)
+       AND ($2::timestamptz IS NULL OR creado_en <= $2::timestamptz)
+       AND ($3::text IS NULL OR usuario_nombre = $3)
+       AND ($4::text IS NULL OR device_id = $4)
+       AND ($5::text IS NULL OR entidad = $5)
+       AND ($6::text IS NULL OR accion ILIKE '%' || $6 || '%')
+     ORDER BY creado_en DESC
+     LIMIT 500`,
+    [desde, hasta, usuario, deviceId, entidad, accion]
+  );
+  res.json(rows);
+});

@@ -1,4 +1,4 @@
-name: Compilar APK Android - MI ALMACÉN POS
+name: Compilar APK Android - NEXORA POS
 
 on:
   workflow_dispatch:
@@ -42,5 +42,5 @@ jobs:
       - name: Subir APK listo para descargar
         uses: actions/upload-artifact@v4
         with:
-          name: mi-almacen-pos-android-apk
+          name: nexora-pos-android-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
