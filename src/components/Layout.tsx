@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   LayoutDashboard,
   ShoppingCart,
@@ -7,11 +7,19 @@ import {
   Wallet,
   Receipt,
   BarChart3,
+  Server,
   Settings,
   Wifi,
   WifiOff,
   RefreshCw,
   AlertTriangle,
+  UserCheck,
+  Truck,
+  Users,
+  Sun,
+  Moon,
+  LayoutGrid,
+  X,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { AppPage } from '../types';
@@ -22,32 +30,104 @@ const NAV_ITEMS: { id: AppPage; label: string; shortLabel: string; icon: React.R
   { id: 'products', label: 'Productos', shortLabel: 'Productos', icon: <Package size={20} /> },
   { id: 'inventory', label: 'Inventario', shortLabel: 'Stock', icon: <Boxes size={20} /> },
   { id: 'cash', label: 'Caja', shortLabel: 'Caja', icon: <Wallet size={20} /> },
+  { id: 'suppliers', label: 'Proveedores', shortLabel: 'Proveed.', icon: <Truck size={20} /> },
+  { id: 'customers', label: 'Clientes / Fiado', shortLabel: 'Clientes', icon: <Users size={20} /> },
   { id: 'sales', label: 'Comprobantes', shortLabel: 'Ventas', icon: <Receipt size={20} /> },
   { id: 'reports', label: 'Reportes', shortLabel: 'Reportes', icon: <BarChart3 size={20} /> },
+  { id: 'sync', label: 'Sincronización', shortLabel: 'Sync', icon: <RefreshCw size={20} /> },
+  { id: 'studio', label: 'Studio Servidor', shortLabel: 'Studio', icon: <Server size={20} /> },
   { id: 'settings', label: 'Configuración', shortLabel: 'Ajustes', icon: <Settings size={20} /> },
 ];
 
-export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { page, setPage, isOnline, isSyncing, syncQueue, triggerSync, settings, currentUser } = useApp();
+type ThemeMode = 'light' | 'dark';
 
-  const pendingCount = syncQueue.filter((q) => q.status === 'pending' || q.status === 'error').length;
+function getInitialTheme(): ThemeMode {
+  try {
+    const attr = document.documentElement.getAttribute('data-theme');
+    if (attr === 'dark' || attr === 'light') return attr;
+    const saved = localStorage.getItem('nexora_theme');
+    if (saved === 'dark' || saved === 'light') return saved;
+    if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+      return 'dark';
+    }
+  } catch {
+    // Fallback silencioso
+  }
+  return 'light';
+}
+
+function applyTheme(next: ThemeMode) {
+  document.documentElement.setAttribute('data-theme', next);
+  try {
+    localStorage.setItem('nexora_theme', next);
+  } catch {
+    // Ignorar error de almacenamiento en modo privado
+  }
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) {
+    meta.setAttribute('content', next === 'dark' ? '#071324' : '#0b1f3a');
+  }
+}
+
+export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { page, setPage, isOnline, isSyncing, syncQueue, triggerSync, settings, currentUser, permissions } = useApp();
+  const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  useEffect(() => {
+    applyTheme(theme);
+  }, [theme]);
+
+  const toggleTheme = () => {
+    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  };
+
+  const visibleNavItems = NAV_ITEMS.filter((item) => {
+    if (item.id === 'reports') return permissions.canViewReports;
+    if (item.id === 'suppliers') return permissions.canManageSuppliers || permissions.canManagePurchases;
+    if (item.id === 'customers') return permissions.canManageCustomers || permissions.canCollectCustomerDebt;
+    if (item.id === 'inventory') return permissions.canAdjustStock || permissions.canViewReports;
+    if (item.id === 'cash') return permissions.canManageCash || permissions.canViewReports;
+    if (item.id === 'pos') return permissions.canSell;
+    return true;
+  });
+
+  const pendingCount = syncQueue.filter(
+    (q) =>
+      q.status === 'pending' ||
+      q.status === 'processing' ||
+      (q.status as string) === 'failed' ||
+      (q.status as string) === 'error'
+  ).length;
   const conflictCount = syncQueue.filter((q) => q.status === 'conflict').length;
-  const activeTitle = NAV_ITEMS.find((n) => n.id === page)?.label || 'MI ALMACÉN POS';
+  const activeTitle = NAV_ITEMS.find((n) => n.id === page)?.label || 'NEXORA POS';
+
+  const primaryMobileItems = visibleNavItems.slice(0, 4);
+  const primaryMobileIds = new Set(primaryMobileItems.map((i) => i.id));
+  const isOverflowActive = !primaryMobileIds.has(page);
+
+  const navigateTo = (target: AppPage) => {
+    setPage(target);
+    setMobileMenuOpen(false);
+  };
 
   return (
     <div className="app-shell">
       <aside className="sidebar no-print">
         <div className="sidebar-brand">
-          <h1>MI ALMACÉN POS</h1>
-          <span>{settings?.store_name || 'Almacén / Kiosco'}</span>
+          <div className="brand-mark" aria-hidden="true">N</div>
+          <div style={{ minWidth: 0 }}>
+            <h1>NEXORA POS</h1>
+            <span>Tu comercio, más simple</span>
+          </div>
         </div>
 
-        <nav className="sidebar-nav">
-          {NAV_ITEMS.map((item) => (
+        <nav className="sidebar-nav" aria-label="Navegación principal">
+          {visibleNavItems.map((item) => (
             <button
               key={item.id}
               className={`nav-btn ${page === item.id ? 'active' : ''}`}
-              onClick={() => setPage(item.id)}
+              onClick={() => navigateTo(item.id)}
             >
               {item.icon}
               <span>{item.label}</span>
@@ -55,21 +135,77 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
           ))}
         </nav>
 
-        <div style={{ padding: '14px 16px', borderTop: '1px solid #1e293b', fontSize: '0.8rem', color: '#94a3b8' }}>
-          <div style={{ fontWeight: 700, color: '#f8fafc' }}>{currentUser?.full_name}</div>
-          <div style={{ textTransform: 'capitalize' }}>Rol: {currentUser?.role}</div>
+        <div className="sidebar-footer">
+          <button
+            type="button"
+            className="nav-btn"
+            onClick={toggleTheme}
+            style={{ background: 'rgba(255, 255, 255, 0.05)' }}
+            title={theme === 'dark' ? 'Cambiar a modo claro' : 'Cambiar a modo oscuro'}
+          >
+            {theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}
+            <span>{theme === 'dark' ? 'Modo claro' : 'Modo oscuro'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => navigateTo('settings')}
+            style={{
+              padding: '10px 12px',
+              border: '1px solid var(--sidebar-border)',
+              borderRadius: 10,
+              background: 'rgba(255, 255, 255, 0.03)',
+              textAlign: 'left',
+              cursor: 'pointer',
+              fontSize: '0.8rem',
+              color: '#94a3b8',
+              width: '100%',
+            }}
+            title="Cambiar de operador o editar perfil"
+          >
+            <div style={{ fontWeight: 700, color: '#f8fafc' }}>{currentUser?.full_name}</div>
+            <div style={{ textTransform: 'capitalize' }}>Rol: {currentUser?.role} (Cambiar)</div>
+          </button>
         </div>
       </aside>
 
       <div className="main-area">
         <header className="topbar no-print">
-          <h2 className="topbar-title">{activeTitle}</h2>
+          <div style={{ minWidth: 0 }}>
+            <h2 className="topbar-title">{activeTitle}</h2>
+            <div className="topbar-subtitle">
+              {settings?.store_name || 'NEXORA POS — Tu comercio, más simple'}
+            </div>
+          </div>
           <div className="topbar-status">
+            <button
+              type="button"
+              className="btn btn-outline"
+              style={{ minHeight: 36, padding: '4px 10px', fontSize: '0.82rem' }}
+              onClick={toggleTheme}
+              title={theme === 'dark' ? 'Cambiar a modo claro' : 'Cambiar a modo oscuro'}
+              aria-label={theme === 'dark' ? 'Cambiar a modo claro' : 'Cambiar a modo oscuro'}
+            >
+              {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
+            </button>
+
+            <button
+              type="button"
+              className="badge badge-neutral"
+              style={{ cursor: 'pointer', minHeight: 34 }}
+              onClick={() => navigateTo('settings')}
+              title="Cambiar operador de turno"
+            >
+              <UserCheck size={14} />
+              {currentUser?.full_name || 'Operador'}
+            </button>
+
             {conflictCount > 0 && (
               <button
+                type="button"
                 className="badge badge-danger"
-                style={{ border: 'none', cursor: 'pointer' }}
-                onClick={() => setPage('settings')}
+                style={{ border: 'none', cursor: 'pointer', minHeight: 34 }}
+                onClick={() => navigateTo('sync')}
               >
                 <AlertTriangle size={14} />
                 {conflictCount} conflicto(s)
@@ -77,9 +213,14 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
             )}
 
             {pendingCount > 0 && (
-              <span className="badge badge-warning">
+              <button
+                type="button"
+                className="badge badge-warning"
+                style={{ border: 'none', cursor: 'pointer', minHeight: 34 }}
+                onClick={() => navigateTo('sync')}
+              >
                 {pendingCount} pendiente(s) de sync
-              </span>
+              </button>
             )}
 
             <span className={`badge ${isOnline ? 'badge-success' : 'badge-danger'}`}>
@@ -88,8 +229,9 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
             </span>
 
             <button
+              type="button"
               className="btn btn-outline"
-              style={{ minHeight: 34, padding: '4px 10px', fontSize: '0.8rem' }}
+              style={{ minHeight: 36, padding: '4px 12px', fontSize: '0.82rem' }}
               onClick={triggerSync}
               disabled={isSyncing || !isOnline}
               title="Sincronizar ahora"
@@ -101,44 +243,104 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
         </header>
 
         {!isOnline && (
-          <div
-            className="no-print"
-            style={{
-              background: '#fef3c7',
-              color: '#92400e',
-              padding: '8px 20px',
-              fontSize: '0.85rem',
-              fontWeight: 600,
-              borderBottom: '1px solid #fde68a',
-            }}
-          >
-            Modo sin internet activo: podés seguir vendiendo con normalidad. Si hay varios dispositivos operando offline en simultáneo, recordá que las existencias locales pueden estar desactualizadas hasta sincronizar.
+          <div className="no-print" style={{ padding: '10px 20px 0' }}>
+            <div className="alert alert-warning">
+              <WifiOff size={16} style={{ flexShrink: 0 }} />
+              <span>
+                Modo sin internet activo: podés seguir vendiendo con normalidad. Si hay varios dispositivos operando offline en simultáneo, recordá que las existencias locales pueden estar desactualizadas hasta sincronizar.
+              </span>
+            </div>
           </div>
         )}
 
         <main className="page-content">{children}</main>
       </div>
 
-      {/* Navegación inferior para celulares Android */}
-      <nav className="bottom-nav no-print">
-        {NAV_ITEMS.slice(0, 5).map((item) => (
+      {/* Navegación inferior para celulares */}
+      <nav className="bottom-nav no-print" aria-label="Navegación móvil">
+        {primaryMobileItems.map((item) => (
           <button
             key={item.id}
+            type="button"
             className={`bottom-nav-btn ${page === item.id ? 'active' : ''}`}
-            onClick={() => setPage(item.id)}
+            onClick={() => navigateTo(item.id)}
           >
             {item.icon}
             <span>{item.shortLabel}</span>
           </button>
         ))}
         <button
-          className={`bottom-nav-btn ${['sales', 'reports', 'settings'].includes(page) ? 'active' : ''}`}
-          onClick={() => setPage(page === 'sales' ? 'reports' : page === 'reports' ? 'settings' : 'sales')}
+          type="button"
+          className={`bottom-nav-btn ${mobileMenuOpen || isOverflowActive ? 'active' : ''}`}
+          onClick={() => setMobileMenuOpen((v) => !v)}
         >
-          <Settings size={20} />
+          <LayoutGrid size={20} />
           <span>Más</span>
         </button>
       </nav>
+
+      {/* Cajón móvil con todos los módulos permitidos */}
+      {mobileMenuOpen && (
+        <div
+          className="mobile-drawer-backdrop no-print"
+          onClick={() => setMobileMenuOpen(false)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Más módulos"
+        >
+          <div className="mobile-drawer" onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <div className="brand-mark" style={{ width: 32, height: 32, fontSize: '0.9rem' }}>N</div>
+                <div>
+                  <div style={{ fontWeight: 800, fontSize: '0.95rem' }}>NEXORA POS</div>
+                  <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Tu comercio, más simple</div>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-outline"
+                style={{ minHeight: 38, padding: '6px 10px' }}
+                onClick={() => setMobileMenuOpen(false)}
+                aria-label="Cerrar menú"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="mobile-drawer-grid">
+              {visibleNavItems.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={`btn ${page === item.id ? 'btn-cyan' : 'btn-outline'}`}
+                  style={{ justifyContent: 'flex-start' }}
+                  onClick={() => navigateTo(item.id)}
+                >
+                  {item.icon}
+                  <span>{item.label}</span>
+                </button>
+              ))}
+            </div>
+
+            <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
+              <button type="button" className="btn btn-outline" style={{ flex: 1 }} onClick={toggleTheme}>
+                {theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}
+                {theme === 'dark' ? 'Modo claro' : 'Modo oscuro'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-outline"
+                style={{ flex: 1 }}
+                onClick={() => navigateTo('settings')}
+              >
+                <UserCheck size={16} />
+                {currentUser?.full_name || 'Operador'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
