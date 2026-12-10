@@ -32,7 +32,9 @@ jobs:
           npm --prefix backend run build
           node --check public/sw.js
           node --test tests/phase9_backups.test.mjs
-          node --test tests/phase2.test.mjs tests/phase3.test.mjs tests/phase4.test.mjs tests/phase5.test.mjs tests/phase6.test.mjs
+          for t in tests/phase2.test.mjs tests/phase3.test.mjs tests/phase4.test.mjs tests/phase5.test.mjs tests/phase6.test.mjs; do
+            node --test "$t"
+          done
 
       - name: Generar credenciales efímeras de prueba y validar docker compose config
         run: |
