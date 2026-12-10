@@ -239,6 +239,7 @@ export interface AuditLog {
   entity_type: 'product' | 'sale' | 'inventory' | 'cash' | 'settings' | 'auth' | 'supplier' | 'purchase' | 'customer';
   entity_id: string;
   details: Record<string, unknown>;
+  device_id?: string;
   user_name: string;
   synced: boolean;
   created_at: string;
@@ -386,6 +387,7 @@ export interface CustomerAccountMovement {
   return_id?: string | null;
   cash_session_id?: string | null;
   reason: string;
+  due_date?: string | null;
   device_id: string;
   user_name: string;
   synced: boolean;

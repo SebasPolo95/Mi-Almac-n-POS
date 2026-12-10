@@ -232,7 +232,7 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
               type="button"
               className="btn btn-outline"
               style={{ minHeight: 36, padding: '4px 12px', fontSize: '0.82rem' }}
-              onClick={triggerSync}
+              onClick={() => triggerSync()}
               disabled={isSyncing || !isOnline}
               title="Sincronizar ahora"
             >

@@ -345,7 +345,7 @@ export const SettingsPage: React.FC = () => {
             </div>
           )}
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            <button className="btn btn-accent" onClick={triggerSync}>
+            <button className="btn btn-accent" onClick={() => triggerSync()}>
               <RefreshCw size={16} /> Sincronizar Cola
             </button>
             <button className="btn btn-outline" onClick={handlePullCatalog} disabled={!isSupabaseConfigured}>

@@ -74,12 +74,13 @@ export function mapRemoteSaleReturn(row: RawRow): SaleReturn {
   const rawItems = Array.isArray(row.items) ? (row.items as RawRow[]) : [];
   const items: SaleReturnItem[] = rawItems.map((it) => ({
     sale_item_id: str(it.venta_item_id),
+    sale_id: str(row.venta_id),
     product_id: str(it.producto_id),
     product_name: str(it.producto_nombre),
     quantity: num(it.cantidad),
     unit_price: num(it.precio_unitario),
     unit_cost: num(it.costo_unitario, 0),
-    original_discount: num(it.descuento_original, 0),
+    discount: num(it.descuento_original, 0),
     refund_amount: num(it.monto_reintegro),
   }));
 
@@ -87,6 +88,7 @@ export function mapRemoteSaleReturn(row: RawRow): SaleReturn {
     id: str(row.id),
     client_tx_id: str(row.client_tx_id),
     sale_id: str(row.venta_id),
+    receipt_number: str(row.numero_comprobante || row.receipt_number || ''),
     device_id: str(row.device_id),
     user_name: str(row.usuario_nombre),
     reason: str(row.motivo),

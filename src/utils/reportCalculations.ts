@@ -451,9 +451,9 @@ export function computePurchasesAndSuppliersReport(params: {
         date: p.created_at,
         product_id: it.product_id,
         product_name: it.product_name,
-        supplier_name: p.supplier_nombre || p.supplier_name,
+        supplier_name: p.supplier_name,
         unit_cost: it.unit_cost,
-        quantity: it.cantidad ?? it.quantity,
+        quantity: it.quantity,
       });
     }
   }
@@ -639,10 +639,11 @@ export function computeInventoryReport(params: {
 
   const movementsByType: Record<InventoryMovement['type'], { count: number; units: number }> = {
     purchase: { count: 0, units: 0 },
+    entry: { count: 0, units: 0 },
+    exit: { count: 0, units: 0 },
+    adjustment: { count: 0, units: 0 },
     sale: { count: 0, units: 0 },
     return: { count: 0, units: 0 },
-    adjustment: { count: 0, units: 0 },
-    loss: { count: 0, units: 0 },
   };
 
   const movedProductIds = new Set<string>();
