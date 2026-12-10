@@ -293,9 +293,9 @@ test('8. Rutas del backend restringen permisos, auditan y no exponen secretos', 
 
 test('9. Scripts de verificación y restauración pasan sintaxis bash -n y bloquean sobrescritura accidental', () => {
   execFileSync('bash', ['-n', 'scripts/backup-verify.sh']);
-  execFileSync('bash', ['-n', 'scripts/restore-postgres.sh']);
+  execFileSync('bash', ['-n', path.resolve(process.cwd(), 'scripts/restore-postgres.sh')]);
 
-  const restoreSh = fs.readFileSync('scripts/restore-postgres.sh', 'utf8');
+  const restoreSh = fs.readFileSync(path.resolve(process.cwd(), 'scripts/restore-postgres.sh'), 'utf8');
   assert.match(restoreSh, /--allow-production-overwrite/);
   assert.match(restoreSh, /RESTAURAR/);
   assert.match(restoreSh, /pg_restore/);
@@ -303,4 +303,52 @@ test('9. Scripts de verificación y restauración pasan sintaxis bash -n y bloqu
   const doc = fs.readFileSync('docs/BACKUP_AND_RESTORE.md', 'utf8');
   assert.match(doc, /nexora_restore_test/);
   assert.match(doc, /SHA-256/);
+});
+
+test('10. restore-postgres.sh bloquea producción detectada por DATABASE_URL/PGDATABASE y bases de sistema', () => {
+  execFileSync('bash', ['-n', path.resolve(process.cwd(), 'scripts/restore-postgres.sh')]);
+
+  // Debe bloquear una base de producción personalizada detectada en DATABASE_URL
+  assert.throws(
+    () =>
+      execFileSync('bash', [path.resolve(process.cwd(), 'scripts/restore-postgres.sh'), '--file', 'dummy.dump.gz', '--target-db', 'db_prod_real'], {
+        env: { ...process.env, DATABASE_URL: 'postgres://user:pass@127.0.0.1:5432/db_prod_real' },
+        stdio: 'pipe',
+      }),
+    (err) => err.status === 3
+  );
+
+  // Debe bloquear una base de producción detectada en PGDATABASE
+  assert.throws(
+    () =>
+      execFileSync('bash', [path.resolve(process.cwd(), 'scripts/restore-postgres.sh'), '--file', 'dummy.dump.gz', '--target-db', 'otra_prod'], {
+        env: { ...process.env, PGDATABASE: 'otra_prod' },
+        stdio: 'pipe',
+      }),
+    (err) => err.status === 3
+  );
+
+  // Debe bloquear siempre bases de sistema
+  for (const sysDb of ['postgres', 'template0', 'template1']) {
+    assert.throws(
+      () =>
+        execFileSync('bash', [path.resolve(process.cwd(), 'scripts/restore-postgres.sh'), '--file', 'dummy.dump.gz', '--target-db', sysDb], {
+          stdio: 'pipe',
+        }),
+      (err) => err.status === 3
+    );
+  }
+});
+
+test('11. Cron y retención: /usr/local/bin/node, exec crond, TZ, healthcheck y retención diferenciada', () => {
+  const yml = fs.readFileSync('docker-compose.yml', 'utf8');
+  assert.match(yml, /\/usr\/local\/bin\/node \/app\/dist\/backupCli\.js/);
+  assert.match(yml, /exec crond -f -l 2/);
+  assert.match(yml, /TZ: \$\{TZ:-America\/Argentina\/Cordoba\}/);
+  assert.match(yml, /pgrep -x crond/);
+
+  const doc = fs.readFileSync('docs/BACKUP_AND_RESTORE.md', 'utf8');
+  assert.match(doc, /Almacenamiento local/);
+  assert.match(doc, /Almacenamiento remoto en MinIO/);
+  assert.match(doc, /indefinidamente/);
 });

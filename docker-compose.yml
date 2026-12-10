@@ -94,6 +94,7 @@ services:
         condition: service_started
     environment:
       NODE_ENV: ${NODE_ENV:-production}
+      TZ: ${TZ:-America/Argentina/Cordoba}
       DIRECT_DATABASE_URL: postgres://${POSTGRES_USER:-pos_admin}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD es obligatorio en .env}@postgres:5432/${POSTGRES_DB:-mi_almacen_pos}
       MINIO_ENDPOINT: http://minio:9000
       MINIO_PUBLIC_URL: ${MINIO_PUBLIC_URL:-http://127.0.0.1:9000}
@@ -107,7 +108,12 @@ services:
     entrypoint:
       - sh
       - -c
-      - 'echo "0 3 * * * node /app/dist/backupCli.js >> /proc/1/fd/1 2>> /proc/1/fd/2" > /etc/crontabs/root && crond -f -l 2'
+      - 'echo "0 3 * * * /usr/local/bin/node /app/dist/backupCli.js >> /backups/backup-cron.log 2>&1" > /etc/crontabs/root && exec crond -f -l 2'
+    healthcheck:
+      test: ["CMD-SHELL", "pgrep -x crond >/dev/null && test -f /app/dist/backupCli.js"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
 
 volumes:
   pgdata:

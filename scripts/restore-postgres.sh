@@ -12,7 +12,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BACKUP_FILE=""
 TARGET_DB=""
 EXPECTED_SHA=""
-PROD_DB="${POSTGRES_DB:-mi_almacen_pos}"
 ALLOW_PROD_OVERWRITE="false"
 
 while [ "$#" -gt 0 ]; do
@@ -50,8 +49,44 @@ if ! echo "$TARGET_DB" | grep -Eq '^[a-zA-Z0-9_]+$'; then
   exit 2
 fi
 
-if [ "$TARGET_DB" = "$PROD_DB" ] && [ "$ALLOW_PROD_OVERWRITE" != "true" ]; then
-  echo "[BLOQUEADO] Se rechazó restaurar directamente sobre la base de producción ($PROD_DB)." >&2
+# Bloquear siempre bases de sistema de PostgreSQL
+case "$TARGET_DB" in
+  postgres|template0|template1)
+    echo "[BLOQUEADO] No está permitido restaurar sobre la base de sistema '$TARGET_DB'." >&2
+    exit 3
+    ;;
+esac
+
+# Extraer nombre de base desde URL de conexión sin exponer credenciales
+extract_db_from_url() {
+  local url="${1:-}"
+  if [ -z "$url" ]; then
+    return 0
+  fi
+  printf '%s' "$url" | sed -E 's#^[^:]+://([^/@]+@)?[^/]+/([^?]+).*#\2#'
+}
+
+DB_FROM_URL="$(extract_db_from_url "${DATABASE_URL:-}")"
+DB_FROM_DIRECT_URL="$(extract_db_from_url "${DIRECT_DATABASE_URL:-}")"
+
+# Identificar todas las posibles bases de producción desde variables reales de conexión
+PROD_CANDIDATES=()
+for cand in "${PGDATABASE:-}" "${POSTGRES_DB:-}" "$DB_FROM_URL" "$DB_FROM_DIRECT_URL" "mi_almacen_pos"; do
+  if [ -n "$cand" ]; then
+    PROD_CANDIDATES+=("$cand")
+  fi
+done
+
+IS_PROD_TARGET="false"
+for prod_name in "${PROD_CANDIDATES[@]}"; do
+  if [ "$TARGET_DB" = "$prod_name" ]; then
+    IS_PROD_TARGET="true"
+    break
+  fi
+done
+
+if [ "$IS_PROD_TARGET" = "true" ] && [ "$ALLOW_PROD_OVERWRITE" != "true" ]; then
+  echo "[BLOQUEADO] Se rechazó restaurar directamente sobre la base de producción detectada ('$TARGET_DB')." >&2
   echo "            Usá una base aislada (ej: --target-db nexora_restore_test) o pasá --allow-production-overwrite." >&2
   exit 3
 fi
@@ -70,8 +105,8 @@ else
   "$SCRIPT_DIR/backup-verify.sh" "$BACKUP_FILE"
 fi
 
-if [ "$TARGET_DB" = "$PROD_DB" ]; then
-  echo "[ADVERTENCIA] Vas a sobrescribir la base de producción: $PROD_DB"
+if [ "$IS_PROD_TARGET" = "true" ]; then
+  echo "[ADVERTENCIA] Vas a sobrescribir la base de producción: $TARGET_DB"
   printf "Escribí RESTAURAR para continuar: "
   read -r CONFIRM
   if [ "$CONFIRM" != "RESTAURAR" ]; then
@@ -79,6 +114,9 @@ if [ "$TARGET_DB" = "$PROD_DB" ]; then
     exit 4
   fi
 fi
+
+# Evitar que PGDATABASE heredada desvíe comandos psql/pg_restore hacia producción
+unset PGDATABASE
 
 TMP_DUMP="$(mktemp /tmp/nexora_restore_XXXXXX.dump)"
 cleanup() {
@@ -95,7 +133,7 @@ if [ "$DB_EXISTS" != "1" ]; then
   psql -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE \"$TARGET_DB\";"
 fi
 
-echo "[4/4] Ejecutando pg_restore en '$TARGET_DB'..."
+echo "[4/4] Ejecutando pg_restore exclusivamente sobre '$TARGET_DB'..."
 pg_restore \
   --dbname="$TARGET_DB" \
   --no-owner \

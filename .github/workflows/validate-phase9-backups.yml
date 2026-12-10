@@ -1,0 +1,247 @@
+name: Validar Fase 9 Bloque 1 (Backups + Restauración Real)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  validate-backups-and-restore:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Descargar código
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Instalar cliente PostgreSQL 16 en runner
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client-16 gzip coreutils curl jq || sudo apt-get install -y -qq postgresql-client gzip coreutils curl jq
+          psql --version
+          pg_restore --version
+
+      - name: Compilar Frontend y Backend + Pruebas automatizadas
+        run: |
+          npm install
+          npm run build
+          npm --prefix backend install
+          npm --prefix backend run build
+          node --check public/sw.js
+          node --test tests/phase9_backups.test.mjs
+          node --test tests/phase2.test.mjs tests/phase3.test.mjs tests/phase4.test.mjs tests/phase5.test.mjs tests/phase6.test.mjs
+
+      - name: Generar credenciales efímeras de prueba y validar docker compose config
+        run: |
+          PG_PASS="$(openssl rand -hex 16)"
+          JWT_SEC="$(openssl rand -hex 32)"
+          MINIO_USER="ci_minio_$(openssl rand -hex 4)"
+          MINIO_PASS="$(openssl rand -hex 16)"
+
+          echo "::add-mask::$PG_PASS"
+          echo "::add-mask::$JWT_SEC"
+          echo "::add-mask::$MINIO_USER"
+          echo "::add-mask::$MINIO_PASS"
+
+          cat > .env <<EOF
+          POSTGRES_DB=nexora_ci_test
+          POSTGRES_USER=pos_admin_ci
+          POSTGRES_PASSWORD=${PG_PASS}
+          JWT_SECRET=${JWT_SEC}
+          MINIO_ROOT_USER=${MINIO_USER}
+          MINIO_ROOT_PASSWORD=${MINIO_PASS}
+          MINIO_BUCKET=pos-archivos
+          MINIO_PUBLIC_URL=http://127.0.0.1:9000
+          BACKUP_RETENTION_DAYS=30
+          TZ=America/Argentina/Cordoba
+          EOF
+
+          docker compose config >/dev/null
+          echo "docker compose config OK (sin secretos impresos)"
+
+          # Verificar que postgres, pgbouncer y minio estén ligados exclusivamente a 127.0.0.1
+          grep -q '"127.0.0.1:5432:5432"' docker-compose.yml
+          grep -q '"127.0.0.1:6432:5432"' docker-compose.yml
+          grep -q '"127.0.0.1:9000:9000"' docker-compose.yml
+          grep -q '"127.0.0.1:9001:9001"' docker-compose.yml
+
+      - name: Construir y levantar servicios Docker reales
+        run: |
+          docker compose up -d --build
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:4000/health >/dev/null 2>&1; then
+              echo "Backend saludable en intento $i"
+              break
+            fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:4000/health
+          docker compose ps
+
+      - name: Validar contenedor backup-cron y ejecución manual del CLI
+        run: |
+          docker exec pos_backup_cron sh -c '
+            test -x /usr/local/bin/node &&
+            test -f /app/dist/backupCli.js &&
+            pgrep -x crond >/dev/null &&
+            grep -q "0 3 \* \* \* /usr/local/bin/node /app/dist/backupCli.js" /etc/crontabs/root &&
+            date
+          '
+          docker exec pos_backup_cron /usr/local/bin/node /app/dist/backupCli.js >> /tmp/cli_out.log 2>&1 || true
+          docker exec pos_backup_cron sh -c '/usr/local/bin/node /app/dist/backupCli.js >> /backups/backup-cron.log 2>&1'
+          docker exec pos_backup_cron test -s /backups/backup-cron.log
+          docker compose restart backup-cron
+          sleep 3
+          docker exec pos_backup_cron pgrep -x crond >/dev/null
+
+      - name: Aplicar migración 007 (idempotencia) y sembrar datos de prueba
+        run: |
+          set -a && . ./.env && set +a
+          export PGHOST=127.0.0.1 PGPORT=5432 PGUSER="$POSTGRES_USER" PGPASSWORD="$POSTGRES_PASSWORD" PGDATABASE="$POSTGRES_DB"
+
+          # Insertar datos iniciales de prueba antes de re-aplicar 007
+          psql -v ON_ERROR_STOP=1 -c "
+            INSERT INTO productos (id, nombre, codigo_barras, precio_costo, precio_venta, stock_actual)
+            VALUES ('11111111-1111-1111-1111-111111111111', 'Yerba Mate CI 1kg', '7790001000011', 2500, 3500, 20)
+            ON CONFLICT (id) DO NOTHING;
+
+            INSERT INTO clientes (id, nombre, dni_cuit, limite_credito, saldo_actual)
+            VALUES ('22222222-2222-2222-2222-222222222222', 'Cliente Prueba CI', '20304050607', 50000, 0)
+            ON CONFLICT (id) DO NOTHING;
+
+            INSERT INTO sesiones_caja (id, client_tx_id, usuario_apertura, monto_inicial, estado)
+            VALUES ('33333333-3333-3333-3333-333333333333', 'ci_caja_1', 'admin_ci', 10000, 'open')
+            ON CONFLICT (client_tx_id) DO NOTHING;
+
+            INSERT INTO ventas (id, client_tx_id, numero_comprobante, sesion_caja_id, cliente_id, device_id, usuario_nombre, subtotal, total, creado_en_cliente)
+            VALUES ('44444444-4444-4444-4444-444444444444', 'ci_venta_1', 'CI-0001', '33333333-3333-3333-3333-333333333333', '22222222-2222-2222-2222-222222222222', 'term-ci-1', 'admin_ci', 3500, 3500, now())
+            ON CONFLICT (client_tx_id) DO NOTHING;
+
+            INSERT INTO venta_items (id, venta_id, producto_id, producto_nombre, cantidad, precio_unitario, costo_unitario, subtotal)
+            VALUES ('55555555-5555-5555-5555-555555555555', '44444444-4444-4444-4444-444444444444', '11111111-1111-1111-1111-111111111111', 'Yerba Mate CI 1kg', 1, 3500, 2500, 3500)
+            ON CONFLICT (id) DO NOTHING;
+          "
+
+          # Aplicar migración 007 dos veces para validar idempotencia sin pérdida de datos
+          psql -v ON_ERROR_STOP=1 -f backend/db/migrations/007_phase9_backups_and_admin.sql
+          psql -v ON_ERROR_STOP=1 -f backend/db/migrations/007_phase9_backups_and_admin.sql
+
+          PROD_COUNT="$(psql -tAc "SELECT COUNT(*) FROM productos WHERE id = '11111111-1111-1111-1111-111111111111'")"
+          [ "$PROD_COUNT" -eq 1 ]
+
+      - name: Probar RBAC, backup manual real, MinIO, SHA-256, gzip, pg_restore y restauración en nexora_restore_test
+        run: |
+          set -a && . ./.env && set +a
+          export PGHOST=127.0.0.1 PGPORT=5432 PGUSER="$POSTGRES_USER" PGPASSWORD="$POSTGRES_PASSWORD" PGDATABASE="$POSTGRES_DB"
+
+          ADMIN_PASS="AdminCiPass!2026"
+          CAJERO_PASS="CajeroCiPass!2026"
+          echo "::add-mask::$ADMIN_PASS"
+          echo "::add-mask::$CAJERO_PASS"
+
+          # Setup admin inicial
+          ADMIN_TOKEN="$(curl -fsS -X POST http://127.0.0.1:4000/api/auth/setup \
+            -H 'Content-Type: application/json' \
+            -d "{\"nombre_completo\":\"Admin CI\",\"email\":\"admin@ci.local\",\"password\":\"${ADMIN_PASS}\",\"pin\":\"1234\"}" | jq -r '.token')"
+          [ -n "$ADMIN_TOKEN" ] && [ "$ADMIN_TOKEN" != "null" ]
+          echo "::add-mask::$ADMIN_TOKEN"
+
+          # Crear cajero y obtener su token
+          curl -fsS -X POST http://127.0.0.1:4000/api/studio/users \
+            -H "Authorization: Bearer $ADMIN_TOKEN" \
+            -H 'Content-Type: application/json' \
+            -d "{\"nombre_completo\":\"Cajero CI\",\"email\":\"cajero@ci.local\",\"password\":\"${CAJERO_PASS}\",\"pin\":\"5678\",\"rol\":\"cajero\"}" >/dev/null
+
+          CAJERO_TOKEN="$(curl -fsS -X POST http://127.0.0.1:4000/api/auth/login \
+            -H 'Content-Type: application/json' \
+            -d "{\"email\":\"cajero@ci.local\",\"password\":\"${CAJERO_PASS}\"}" | jq -r '.token')"
+          echo "::add-mask::$CAJERO_TOKEN"
+
+          # 1) Cajero debe recibir 403 al intentar disparar backup manual
+          CAJERO_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:4000/api/studio/backups/run -H "Authorization: Bearer $CAJERO_TOKEN")"
+          echo "HTTP cajero backup/run = $CAJERO_CODE"
+          [ "$CAJERO_CODE" -eq 403 ]
+
+          # 2) Path traversal en descarga debe devolver 400
+          TRAV_CODE="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:4000/api/studio/backups/..%2Fetc%2Fpasswd/download" -H "Authorization: Bearer $ADMIN_TOKEN")"
+          echo "HTTP path traversal = $TRAV_CODE"
+          [ "$TRAV_CODE" -eq 400 ]
+
+          # 3) Backup manual real como admin
+          BACKUP_RESP="$(curl -fsS -X POST http://127.0.0.1:4000/api/studio/backups/run -H "Authorization: Bearer $ADMIN_TOKEN")"
+          BACKUP_FILE="$(printf '%s' "$BACKUP_RESP" | jq -r '.backup.archivo')"
+          BACKUP_SHA="$(printf '%s' "$BACKUP_RESP" | jq -r '.backup.sha256')"
+          BACKUP_SIZE="$(printf '%s' "$BACKUP_RESP" | jq -r '.backup.tamano_bytes')"
+          BACKUP_VERIFIED="$(printf '%s' "$BACKUP_RESP" | jq -r '.backup.verificado_integridad')"
+          echo "Backup generado: $BACKUP_FILE ($BACKUP_SIZE bytes, verificado=$BACKUP_VERIFIED)"
+          [ "$BACKUP_VERIFIED" = "true" ]
+          [ "${#BACKUP_SHA}" -eq 64 ]
+
+          # 4) Descargar desde MinIO mediante URL firmada y verificar integridad real
+          DL_URL="$(curl -fsS "http://127.0.0.1:4000/api/studio/backups/${BACKUP_FILE}/download" -H "Authorization: Bearer $ADMIN_TOKEN" | jq -r '.download_url')"
+          LOCAL_DL="/tmp/${BACKUP_FILE}"
+          LOCAL_URL="${DL_URL/http:\/\/minio:9000/http:\/\/127.0.0.1:9000}"
+          curl -fsSL -H "Host: minio:9000" "$LOCAL_URL" -o "$LOCAL_DL"
+
+          chmod +x scripts/backup-verify.sh scripts/restore-postgres.sh
+          ./scripts/backup-verify.sh "$LOCAL_DL" "$BACKUP_SHA"
+
+          # 5) Verificar que restore-postgres.sh bloquea la base de prueba original (producción simulada)
+          set +e
+          ./scripts/restore-postgres.sh --file "$LOCAL_DL" --target-db "$POSTGRES_DB" --sha256 "$BACKUP_SHA"
+          BLOCK_RC=$?
+          set -e
+          echo "Código de bloqueo contra base principal = $BLOCK_RC"
+          [ "$BLOCK_RC" -eq 3 ]
+
+          # 6) Restaurar exclusivamente en base aislada nexora_restore_test
+          ./scripts/restore-postgres.sh --file "$LOCAL_DL" --target-db nexora_restore_test --sha256 "$BACKUP_SHA"
+
+          # 7) Comparar conteos exactos entre base original y nexora_restore_test
+          for tbl in perfiles_usuario productos ventas venta_items sesiones_caja clientes movimientos_cuenta_corriente auditoria respaldos_sistema; do
+            ORIG_C="$(psql -d "$POSTGRES_DB" -tAc "SELECT COUNT(*) FROM ${tbl}")"
+            REST_C="$(psql -d nexora_restore_test -tAc "SELECT COUNT(*) FROM ${tbl}")"
+            echo "Tabla ${tbl}: original=${ORIG_C} restaurada=${REST_C}"
+            [ "$ORIG_C" = "$REST_C" ]
+          done
+
+          # 8) Verificar que el backend conectado a nexora_restore_test autentica y lee datos restaurados
+          docker run --rm --network host \
+            -e PORT=4010 \
+            -e NODE_ENV=production \
+            -e DATABASE_URL="postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@127.0.0.1:5432/nexora_restore_test" \
+            -e DIRECT_DATABASE_URL="postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@127.0.0.1:5432/nexora_restore_test" \
+            -e JWT_SECRET="${JWT_SECRET}" \
+            -e MINIO_ENDPOINT="http://127.0.0.1:9000" \
+            -e MINIO_ACCESS_KEY="${MINIO_ROOT_USER}" \
+            -e MINIO_SECRET_KEY="${MINIO_ROOT_PASSWORD}" \
+            -d --name pos_backend_restored_check \
+            "$(docker inspect --format='{{.Config.Image}}' pos_backend_api)"
+
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:4010/health >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+
+          RESTORED_TOKEN="$(curl -fsS -X POST http://127.0.0.1:4010/api/auth/login \
+            -H 'Content-Type: application/json' \
+            -d "{\"email\":\"admin@ci.local\",\"password\":\"${ADMIN_PASS}\"}" | jq -r '.token')"
+          echo "::add-mask::$RESTORED_TOKEN"
+          [ -n "$RESTORED_TOKEN" ] && [ "$RESTORED_TOKEN" != "null" ]
+
+          curl -fsS http://127.0.0.1:4010/api/productos -H "Authorization: Bearer $RESTORED_TOKEN" | grep -q "Yerba Mate CI 1kg"
+
+          rm -f "$LOCAL_DL" /tmp/cli_out.log
+          echo "VALIDACIÓN REAL COMPLETA EXITOSA" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Limpiar servicios y datos temporales
+        if: always()
+        run: |
+          docker rm -f pos_backend_restored_check >/dev/null 2>&1 || true
+          docker compose down -v --remove-orphans || true
+          rm -f .env

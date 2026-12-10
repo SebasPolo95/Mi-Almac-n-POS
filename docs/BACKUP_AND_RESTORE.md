@@ -20,7 +20,9 @@ NEXORA POS genera respaldos lógicos en formato custom (`pg_dump -Fc`) comprimid
   4. Cálculo `SHA-256` local.
   5. Subida a MinIO + descarga/lectura del objeto remoto para verificar que el `SHA-256` en MinIO coincide exactamente.
   6. Limpieza de archivos temporales (`.tmp.dump`, `.verify.tmp.dump`).
-- **Retención de 30 días:** solo elimina archivos locales antiguos cuya fila en `respaldos_sistema` tenga `estado = 'success'` y `verificado_integridad = true`. Nunca borra copias fallidas o sin verificar.
+- **Política explícita de retención por ubicación:**
+  - **Almacenamiento local (`/backups` en Docker):** se conservan durante **30 días** (`BACKUP_RETENTION_DAYS`). Pasado ese plazo, únicamente se eliminan archivos locales cuya fila en `respaldos_sistema` tenga `estado = 'success'` **y** `verificado_integridad = true`. Las copias con `estado = 'failed'`, sin verificar o legadas nunca se eliminan automáticamente.
+  - **Almacenamiento remoto en MinIO (`minio:<MINIO_BUCKET>/backups/`):** se conservan **indefinidamente**. NEXORA POS **no elimina automáticamente** objetos remotos en MinIO; cualquier purga remota debe configurarse mediante una regla explícita de ciclo de vida (*ILM / Lifecycle*) en MinIO por el administrador.
 
 ---
 
