@@ -1,20 +1,27 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AppPage,
   AuditLog,
   CashMovement,
   CashSession,
+  Customer,
+  CustomerAccountMovement,
   InventoryMovement,
   Product,
+  Purchase,
+  SafeUserProfile,
   Sale,
+  SaleReturn,
   StoreSettings,
+  Supplier,
+  SupplierAccountMovement,
   SyncQueueItem,
-  UserProfile,
 } from '../types';
 import { idbGetAll } from '../db/indexedDb';
 import { getStoreSettings } from '../db/repository';
-import { getCurrentUser, ROLE_PERMISSIONS } from '../services/authService';
-import { runSyncQueue, SyncRunResult } from '../sync/syncEngine';
+import { getCurrentUser, getPermissionsForRole, ROLE_PERMISSIONS } from '../services/authService';
+import { getBackendToken, isSelfHostedBackendConfigured, subscribePosRealtime } from '../services/posBackendClient';
+import { getSyncMetaMap, pullCatalogIncremental, runSyncQueue, SyncRunResult } from '../sync/syncEngine';
 
 interface ToastMessage {
   id: number;
@@ -28,21 +35,29 @@ interface AppContextValue {
   loading: boolean;
   isOnline: boolean;
   isSyncing: boolean;
+  realtimeConnected: boolean;
+  syncMeta: Record<string, string>;
   lastSyncResult: SyncRunResult | null;
-  currentUser: UserProfile | null;
+  currentUser: SafeUserProfile | null;
   permissions: typeof ROLE_PERMISSIONS['admin'];
   settings: StoreSettings | null;
   products: Product[];
   sales: Sale[];
+  saleReturns: SaleReturn[];
   inventoryMovements: InventoryMovement[];
   cashSessions: CashSession[];
   cashMovements: CashMovement[];
+  suppliers: Supplier[];
+  purchases: Purchase[];
+  supplierMovements: SupplierAccountMovement[];
+  customers: Customer[];
+  customerMovements: CustomerAccountMovement[];
   auditLogs: AuditLog[];
   syncQueue: SyncQueueItem[];
   openCashSession: CashSession | null;
   cashAvailableNow: number;
   refreshData: () => Promise<void>;
-  triggerSync: () => Promise<void>;
+  triggerSync: (options?: { forceFullPull?: boolean }) => Promise<void>;
   notify: (text: string, type?: ToastMessage['type']) => void;
 }
 
@@ -53,18 +68,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [loading, setLoading] = useState(true);
   const [isOnline, setIsOnline] = useState(typeof navigator !== 'undefined' ? navigator.onLine : true);
   const [isSyncing, setIsSyncing] = useState(false);
+  const [realtimeConnected, setRealtimeConnected] = useState(false);
+  const [syncMeta, setSyncMeta] = useState<Record<string, string>>({});
   const [lastSyncResult, setLastSyncResult] = useState<SyncRunResult | null>(null);
 
-  const [currentUser, setCurrentUser] = useState<UserProfile | null>(null);
+  const [currentUser, setCurrentUser] = useState<SafeUserProfile | null>(null);
   const [settings, setSettings] = useState<StoreSettings | null>(null);
   const [products, setProducts] = useState<Product[]>([]);
   const [sales, setSales] = useState<Sale[]>([]);
+  const [saleReturns, setSaleReturns] = useState<SaleReturn[]>([]);
   const [inventoryMovements, setInventoryMovements] = useState<InventoryMovement[]>([]);
   const [cashSessions, setCashSessions] = useState<CashSession[]>([]);
   const [cashMovements, setCashMovements] = useState<CashMovement[]>([]);
+  const [suppliers, setSuppliers] = useState<Supplier[]>([]);
+  const [purchases, setPurchases] = useState<Purchase[]>([]);
+  const [supplierMovements, setSupplierMovements] = useState<SupplierAccountMovement[]>([]);
+  const [customers, setCustomers] = useState<Customer[]>([]);
+  const [customerMovements, setCustomerMovements] = useState<CustomerAccountMovement[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [syncQueue, setSyncQueue] = useState<SyncQueueItem[]>([]);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+
+  const syncingRef = useRef(false);
 
   const notify = useCallback((text: string, type: ToastMessage['type'] = 'info') => {
     const id = Date.now() + Math.floor(Math.random() * 1000);
@@ -80,50 +105,105 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       st,
       prods,
       sls,
+      sReturns,
       invMovs,
       cSessions,
       cMovs,
+      sups,
+      purs,
+      supMovs,
+      custs,
+      custMovs,
       logs,
       queue,
+      meta,
     ] = await Promise.all([
       getCurrentUser(),
       getStoreSettings(),
       idbGetAll<Product>('products'),
       idbGetAll<Sale>('sales'),
+      idbGetAll<SaleReturn>('sale_returns'),
       idbGetAll<InventoryMovement>('inventory_movements'),
       idbGetAll<CashSession>('cash_sessions'),
       idbGetAll<CashMovement>('cash_movements'),
+      idbGetAll<Supplier>('suppliers'),
+      idbGetAll<Purchase>('purchases'),
+      idbGetAll<SupplierAccountMovement>('supplier_movements'),
+      idbGetAll<Customer>('customers'),
+      idbGetAll<CustomerAccountMovement>('customer_movements'),
       idbGetAll<AuditLog>('audit_logs'),
       idbGetAll<SyncQueueItem>('sync_queue'),
+      getSyncMetaMap(),
     ]);
 
     setCurrentUser(user);
     setSettings(st);
     setProducts(prods.sort((a, b) => a.name.localeCompare(b.name)));
     setSales(sls.sort((a, b) => b.created_at.localeCompare(a.created_at)));
+    setSaleReturns(sReturns.sort((a, b) => b.created_at.localeCompare(a.created_at)));
     setInventoryMovements(invMovs.sort((a, b) => b.created_at.localeCompare(a.created_at)));
     setCashSessions(cSessions.sort((a, b) => b.opened_at.localeCompare(a.opened_at)));
     setCashMovements(cMovs.sort((a, b) => b.created_at.localeCompare(a.created_at)));
+    setSuppliers(sups.sort((a, b) => a.name.localeCompare(b.name)));
+    setPurchases(purs.sort((a, b) => b.created_at.localeCompare(a.created_at)));
+    setSupplierMovements(supMovs.sort((a, b) => b.created_at.localeCompare(a.created_at)));
+    setCustomers(custs.sort((a, b) => a.name.localeCompare(b.name)));
+    setCustomerMovements(custMovs.sort((a, b) => b.created_at.localeCompare(a.created_at)));
     setAuditLogs(logs.sort((a, b) => b.created_at.localeCompare(a.created_at)));
     setSyncQueue(queue);
+    setSyncMeta(meta);
     setLoading(false);
   }, []);
 
-  const triggerSync = useCallback(async () => {
-    if (isSyncing) return;
+  const triggerSync = useCallback(async (options?: { forceFullPull?: boolean }) => {
+    if (syncingRef.current) return;
+    syncingRef.current = true;
     setIsSyncing(true);
     try {
-      const res = await runSyncQueue();
+      const res = await runSyncQueue(options);
       setLastSyncResult(res);
       await refreshData();
     } finally {
+      syncingRef.current = false;
       setIsSyncing(false);
     }
-  }, [isSyncing, refreshData]);
+  }, [refreshData]);
 
   useEffect(() => {
-    refreshData();
-  }, [refreshData]);
+    refreshData().then(() => {
+      if (navigator.onLine) {
+        triggerSync();
+      }
+    });
+  }, [refreshData, triggerSync]);
+
+  // Suscripción en tiempo real (WebSocket + LISTEN/NOTIFY) y respaldo por polling incremental
+  useEffect(() => {
+    const unsubscribe =
+      isSelfHostedBackendConfigured && getBackendToken()
+        ? subscribePosRealtime(
+            async (evt) => {
+              const payload = evt as { evento?: string };
+              if (payload?.evento === 'producto_actualizado') {
+                await pullCatalogIncremental(false);
+                await refreshData();
+              }
+            },
+            (connected) => setRealtimeConnected(connected)
+          )
+        : () => {};
+
+    const timer = window.setInterval(() => {
+      if (navigator.onLine) {
+        triggerSync();
+      }
+    }, 45000);
+
+    return () => {
+      unsubscribe();
+      window.clearInterval(timer);
+    };
+  }, [refreshData, triggerSync]);
 
   useEffect(() => {
     const onOnline = () => {
@@ -133,6 +213,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
     const onOffline = () => {
       setIsOnline(false);
+      setRealtimeConnected(false);
       notify('Sin conexión. El sistema continúa operando en modo offline.', 'info');
     };
 
@@ -157,7 +238,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const cashPaid = s.payments
           .filter((p) => p.method === 'efectivo')
           .reduce((pAcc, p) => pAcc + p.amount, 0);
-        // El vuelto se entrega en efectivo
         return acc + Math.max(0, cashPaid - s.change_given);
       }, 0);
 
@@ -169,7 +249,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [openCashSession, sales, cashMovements]);
 
   const permissions = useMemo(
-    () => ROLE_PERMISSIONS[currentUser?.role || 'cajero'],
+    () => getPermissionsForRole(currentUser?.role),
     [currentUser]
   );
 
@@ -181,15 +261,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         loading,
         isOnline,
         isSyncing,
+        realtimeConnected,
+        syncMeta,
         lastSyncResult,
         currentUser,
         permissions,
         settings,
         products,
         sales,
+        saleReturns,
         inventoryMovements,
         cashSessions,
         cashMovements,
+        suppliers,
+        purchases,
+        supplierMovements,
+        customers,
+        customerMovements,
         auditLogs,
         syncQueue,
         openCashSession,
