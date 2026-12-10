@@ -20,9 +20,17 @@ jobs:
       - name: Instalar cliente PostgreSQL 16 en runner
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq postgresql-client-16 gzip coreutils curl jq || sudo apt-get install -y -qq postgresql-client gzip coreutils curl jq
-          psql --version
-          pg_restore --version
+          if ! sudo apt-get install -y -qq postgresql-client-16 gzip coreutils curl jq; then
+            sudo apt-get install -y -qq curl ca-certificates gnupg lsb-release
+            sudo install -d /usr/share/postgresql-common/pgdg
+            sudo curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
+            echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq postgresql-client-16 gzip coreutils curl jq
+          fi
+          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+          /usr/lib/postgresql/16/bin/psql --version
+          /usr/lib/postgresql/16/bin/pg_restore --version
 
       - name: Compilar Frontend y Backend + Pruebas automatizadas
         run: |
