@@ -1,3 +1,10 @@
+import {
+  calculateGrossMarginPercent,
+  calculateMarkupPercent,
+  calculateSalePriceFromGrossMargin,
+  calculateSalePriceFromMarkup,
+} from './posCalculations';
+
 const arsFormatter = new Intl.NumberFormat('es-AR', {
   style: 'currency',
   currency: 'ARS',
@@ -58,15 +65,17 @@ export function getDeviceId(): string {
   return id;
 }
 
-export function calculateMarginPercent(cost: number, sale: number): number {
-  if (cost <= 0) return sale > 0 ? 100 : 0;
-  return Number((((sale - cost) / cost) * 100).toFixed(2));
-}
+export {
+  calculateGrossMarginPercent,
+  calculateMarkupPercent,
+  calculateSalePriceFromGrossMargin,
+  calculateSalePriceFromMarkup,
+};
 
-export function calculateSalePriceFromMargin(cost: number, marginPercent: number): number {
-  if (cost < 0) return 0;
-  return Number((cost * (1 + marginPercent / 100)).toFixed(2));
-}
+/** @deprecated Usar calculateGrossMarginPercent o calculateMarkupPercent explícitamente */
+export const calculateMarginPercent = calculateGrossMarginPercent;
+/** @deprecated Usar calculateSalePriceFromMarkup */
+export const calculateSalePriceFromMargin = calculateSalePriceFromMarkup;
 
 export function isSameLocalDay(isoA: string, dateB = new Date()): boolean {
   const d = new Date(isoA);

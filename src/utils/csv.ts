@@ -1,12 +1,25 @@
 import { Product } from '../types';
-import { calculateMarginPercent, generateUUID } from './format';
+import { calculateGrossMarginPercent, calculateMarkupPercent, generateUUID } from './format';
 
-function escapeCsvCell(val: string | number | boolean): string {
-  const s = String(val ?? '');
-  if (s.includes(';') || s.includes('"') || s.includes('\n')) {
+export function escapeCsvCell(val: string | number | boolean | null | undefined): string {
+  let s = String(val ?? '');
+  // Protección contra inyección de fórmulas en Excel / LibreOffice / Google Sheets
+  if (/^[=+\-@\t\r]/.test(s)) {
+    s = `'${s}`;
+  }
+  if (s.includes(';') || s.includes('"') || s.includes('\n') || s.includes('\r')) {
     return `"${s.replace(/"/g, '""')}"`;
   }
   return s;
+}
+
+export function buildSafeCSV(
+  headers: string[],
+  rows: Array<Array<string | number | boolean | null | undefined>>
+): string {
+  const headerLine = headers.map((h) => escapeCsvCell(h)).join(';');
+  const bodyLines = rows.map((r) => r.map((cell) => escapeCsvCell(cell)).join(';'));
+  return '\uFEFF' + [headerLine, ...bodyLines].join('\n');
 }
 
 export function exportProductsToCSV(products: Product[]): string {
@@ -36,7 +49,6 @@ export function exportProductsToCSV(products: Product[]): string {
       p.active ? 'SI' : 'NO',
     ].join(';')
   );
-  // BOM UTF-8 para que Excel en Windows abra tildes y ñ correctamente
   return '\uFEFF' + [headers.join(';'), ...rows].join('\n');
 }
 
@@ -118,7 +130,8 @@ export function parseProductsCSV(text: string): {
       category: cols[3] || 'General',
       cost_price: cost,
       sale_price: sale,
-      margin_percent: calculateMarginPercent(cost, sale),
+      margin_percent: calculateGrossMarginPercent(cost, sale),
+      markup_percent: calculateMarkupPercent(cost, sale),
       stock,
       min_stock: Number.isNaN(minStock) ? 5 : minStock,
       supplier: cols[8] || '',
