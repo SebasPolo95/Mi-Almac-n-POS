@@ -190,6 +190,10 @@ jobs:
           echo "HTTP path traversal = $TRAV_CODE"
           [ "$TRAV_CODE" -eq 400 ]
 
+          # Snapshot de conteos previos en tablas de bitácora (que reciben filas post-pg_dump)
+          PRE_AUDITORIA="$(psql -d "$POSTGRES_DB" -tAc "SELECT COUNT(*) FROM auditoria")"
+          PRE_RESPALDOS="$(psql -d "$POSTGRES_DB" -tAc "SELECT COUNT(*) FROM respaldos_sistema")"
+
           # 3) Backup manual real como admin
           BACKUP_RESP="$(curl -fsS -X POST http://127.0.0.1:4000/api/studio/backups/run -H "Authorization: Bearer $ADMIN_TOKEN")"
           BACKUP_FILE="$(printf '%s' "$BACKUP_RESP" | jq -r '.backup.archivo')"
@@ -221,12 +225,18 @@ jobs:
           ./scripts/restore-postgres.sh --file "$LOCAL_DL" --target-db nexora_restore_test --sha256 "$BACKUP_SHA"
 
           # 7) Comparar conteos exactos entre base original y nexora_restore_test
-          for tbl in perfiles_usuario productos ventas venta_items sesiones_caja clientes movimientos_cuenta_corriente auditoria respaldos_sistema; do
+          for tbl in perfiles_usuario productos ventas venta_items sesiones_caja clientes movimientos_cuenta_corriente; do
             ORIG_C="$(psql -d "$POSTGRES_DB" -tAc "SELECT COUNT(*) FROM ${tbl}")"
             REST_C="$(psql -d nexora_restore_test -tAc "SELECT COUNT(*) FROM ${tbl}")"
             echo "Tabla ${tbl}: original=${ORIG_C} restaurada=${REST_C}"
             [ "$ORIG_C" = "$REST_C" ]
           done
+          REST_AUD="$(psql -d nexora_restore_test -tAc "SELECT COUNT(*) FROM auditoria")"
+          REST_RES="$(psql -d nexora_restore_test -tAc "SELECT COUNT(*) FROM respaldos_sistema")"
+          echo "Tabla auditoria: pre_backup=${PRE_AUDITORIA} restaurada=${REST_AUD}"
+          echo "Tabla respaldos_sistema: pre_backup=${PRE_RESPALDOS} restaurada=${REST_RES}"
+          [ "$PRE_AUDITORIA" = "$REST_AUD" ]
+          [ "$PRE_RESPALDOS" = "$REST_RES" ]
 
           # 8) Verificar que el backend conectado a nexora_restore_test autentica y lee datos restaurados
           docker run --rm --network host \
