@@ -12,11 +12,19 @@ import {
   signToken,
   verifySecretAsync,
 } from './auth.js';
-import { getSignedDownloadUrl, uploadObject } from './storage.js';
+import { getSignedDownloadUrl, headObject, uploadObject } from './storage.js';
+import {
+  ConcurrentBackupError,
+  DEFAULT_BACKUP_DIR,
+  isValidBackupFilename,
+  listBackupHistory,
+  runVerifiedBackup,
+  sanitizeErrorMessage,
+} from './backupService.js';
 
 export const router = Router();
 
-const BACKUP_DIR = process.env.BACKUP_DIR || '/backups';
+const BACKUP_DIR = DEFAULT_BACKUP_DIR;
 
 // Rate limiter en memoria para endpoints críticos de autenticación
 const rateAttempts = new Map<string, { count: number; lockedUntil: number }>();
@@ -1066,34 +1074,117 @@ router.get('/studio/health', requireAuth, async (_req, res) => {
   });
 });
 
-// 8. STUDIO: RESPALDOS AUTOMÁTICOS Y DESCARGA DESDE MINIO
+// 8. STUDIO: RESPALDOS AUTOMÁTICOS, MANUALES, HISTORIAL Y DESCARGA SEGURA DESDE MINIO
 router.get('/studio/backups', requireAuth, requireRoles('admin', 'auditor'), async (_req, res) => {
-  if (!fs.existsSync(BACKUP_DIR)) {
-    return res.json([]);
+  try {
+    const history = await listBackupHistory(BACKUP_DIR);
+    res.json(
+      history.map((h) => ({
+        ...h,
+        // Alias retrocompatibles con la UI existente
+        name: h.archivo,
+        size_bytes: h.tamano_bytes,
+        created_at: h.creado_en,
+      }))
+    );
+  } catch (err) {
+    res.status(500).json({ error: sanitizeErrorMessage(err) });
   }
-  const files = fs
-    .readdirSync(BACKUP_DIR)
-    .filter((f) => f.endsWith('.dump.gz'))
-    .map((f) => {
-      const stat = fs.statSync(path.join(BACKUP_DIR, f));
-      return { name: f, size_bytes: stat.size, created_at: stat.mtime.toISOString() };
-    })
-    .sort((a, b) => b.created_at.localeCompare(a.created_at));
-  res.json(files);
+});
+
+router.post('/studio/backups/run', requireAuth, requireRoles('admin'), async (req, res) => {
+  const user = (req as Request & { user: AuthUser }).user;
+  const actor = user.email || user.nombre_completo || 'admin';
+  try {
+    const backup = await runVerifiedBackup({
+      tipo: 'manual',
+      ejecutadoPor: actor,
+      backupDir: BACKUP_DIR,
+    });
+
+    await pool.query(
+      `INSERT INTO auditoria (client_tx_id, accion, entidad, entidad_id, detalle, usuario_nombre)
+       VALUES ($1, 'BACKUP_MANUAL_EJECUTADO', 'respaldos_sistema', $2, $3::jsonb, $4)
+       ON CONFLICT (client_tx_id) DO NOTHING`,
+      [
+        `backup_manual_${backup.id}`,
+        backup.id,
+        JSON.stringify({
+          archivo: backup.archivo,
+          tamano_bytes: backup.tamano_bytes,
+          sha256: backup.sha256,
+          verificado_integridad: backup.verificado_integridad,
+        }),
+        actor,
+      ]
+    );
+
+    res.status(201).json({ status: 'ok', backup });
+  } catch (err) {
+    if (err instanceof ConcurrentBackupError) {
+      res.status(409).json({ error: err.message });
+      return;
+    }
+    const safeMsg = sanitizeErrorMessage(err);
+    await pool
+      .query(
+        `INSERT INTO auditoria (client_tx_id, accion, entidad, entidad_id, detalle, usuario_nombre)
+         VALUES ($1, 'BACKUP_MANUAL_FALLIDO', 'respaldos_sistema', 'manual', $2::jsonb, $3)
+         ON CONFLICT (client_tx_id) DO NOTHING`,
+        [`backup_manual_err_${Date.now()}`, JSON.stringify({ error: safeMsg }), actor]
+      )
+      .catch(() => {});
+    res.status(500).json({ error: safeMsg });
+  }
 });
 
 router.get('/studio/backups/:filename/download', requireAuth, requireRoles('admin', 'auditor'), async (req, res) => {
-  const safeName = path.basename(req.params.filename);
-  const fullPath = path.join(BACKUP_DIR, safeName);
-  if (!fs.existsSync(fullPath)) {
-    res.status(404).json({ error: 'Respaldo no encontrado' });
+  const rawName = String(req.params.filename || '');
+  const safeName = path.basename(rawName);
+  if (rawName !== safeName || !isValidBackupFilename(safeName)) {
+    res.status(400).json({ error: 'Nombre de respaldo inválido.' });
     return;
   }
-  const buf = fs.readFileSync(fullPath);
+
   const key = `backups/${safeName}`;
-  await uploadObject(key, buf, 'application/gzip');
-  const url = await getSignedDownloadUrl(key);
-  res.json({ download_url: url, filename: safeName });
+  const resolvedDir = path.resolve(BACKUP_DIR);
+  const fullPath = path.resolve(resolvedDir, safeName);
+  if (!fullPath.startsWith(`${resolvedDir}${path.sep}`)) {
+    res.status(400).json({ error: 'Ruta de respaldo no autorizada.' });
+    return;
+  }
+
+  try {
+    const remoteMeta = await headObject(key);
+    if (!remoteMeta.exists) {
+      if (!fs.existsSync(fullPath)) {
+        res.status(404).json({ error: 'Respaldo no encontrado en MinIO ni en almacenamiento local.' });
+        return;
+      }
+      const buf = fs.readFileSync(fullPath);
+      await uploadObject(key, buf, 'application/gzip');
+    }
+
+    const user = (req as Request & { user: AuthUser }).user;
+    await pool
+      .query(
+        `INSERT INTO auditoria (client_tx_id, accion, entidad, entidad_id, detalle, usuario_nombre)
+         VALUES ($1, 'BACKUP_DESCARGA_SOLICITADA', 'respaldos_sistema', $2, $3::jsonb, $4)
+         ON CONFLICT (client_tx_id) DO NOTHING`,
+        [
+          `backup_dl_${Date.now()}_${safeName}`,
+          safeName,
+          JSON.stringify({ archivo: safeName }),
+          user.email || user.nombre_completo || 'admin',
+        ]
+      )
+      .catch(() => {});
+
+    const url = await getSignedDownloadUrl(key);
+    res.json({ download_url: url, filename: safeName });
+  } catch (err) {
+    res.status(500).json({ error: sanitizeErrorMessage(err) });
+  }
 });
 
 // 9. CREAR EMPLEADO CON PIN NUMÉRICO

@@ -431,3 +431,36 @@ CREATE INDEX IF NOT EXISTS idx_compras_fecha ON compras(creado_en_cliente DESC);
 CREATE INDEX IF NOT EXISTS idx_auditoria_fecha_entidad ON auditoria(creado_en DESC, entidad, accion);
 CREATE INDEX IF NOT EXISTS idx_auditoria_usuario ON auditoria(usuario_nombre, creado_en DESC);
 CREATE INDEX IF NOT EXISTS idx_mov_cta_cte_vencimiento ON movimientos_cuenta_corriente(cliente_id, fecha_vencimiento);
+
+-- FASE 9 (BLOQUE 1): RESPALDOS VERIFICADOS Y COLUMNAS DE ADMINISTRACIÓN
+CREATE TABLE IF NOT EXISTS respaldos_sistema (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  archivo TEXT NOT NULL,
+  ubicacion TEXT NOT NULL DEFAULT '',
+  tamano_bytes BIGINT NOT NULL DEFAULT 0,
+  sha256 TEXT NOT NULL DEFAULT '',
+  tipo TEXT NOT NULL CHECK (tipo IN ('auto', 'manual')) DEFAULT 'auto',
+  estado TEXT NOT NULL CHECK (estado IN ('success', 'failed')),
+  verificado_integridad BOOLEAN NOT NULL DEFAULT false,
+  detalle_error TEXT NOT NULL DEFAULT '',
+  ejecutado_por TEXT NOT NULL DEFAULT 'sistema',
+  creado_en TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_respaldos_sistema_creado_en ON respaldos_sistema(creado_en DESC);
+CREATE INDEX IF NOT EXISTS idx_respaldos_sistema_estado ON respaldos_sistema(estado, creado_en DESC);
+CREATE INDEX IF NOT EXISTS idx_respaldos_sistema_archivo ON respaldos_sistema(archivo);
+
+ALTER TABLE cajas
+  ADD COLUMN IF NOT EXISTS activa BOOLEAN NOT NULL DEFAULT true,
+  ADD COLUMN IF NOT EXISTS app_version TEXT NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS ultima_ip TEXT NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS notas TEXT NOT NULL DEFAULT '';
+
+CREATE INDEX IF NOT EXISTS idx_cajas_activa ON cajas(activa, ultima_sincronizacion DESC);
+
+ALTER TABLE perfiles_usuario
+  ADD COLUMN IF NOT EXISTS pin_actualizado_en TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS actualizado_en TIMESTAMPTZ NOT NULL DEFAULT now();
+
+CREATE INDEX IF NOT EXISTS idx_auditoria_entidad_creado ON auditoria(entidad, creado_en DESC);
