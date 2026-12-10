@@ -8,6 +8,10 @@ import { InventoryPage } from './pages/InventoryPage';
 import { CashPage } from './pages/CashPage';
 import { SalesHistoryPage } from './pages/SalesHistoryPage';
 import { ReportsPage } from './pages/ReportsPage';
+import { StudioAdminPage } from './pages/StudioAdminPage';
+import { SyncStatusPage } from './pages/SyncStatusPage';
+import { SuppliersPurchasesPage } from './pages/SuppliersPurchasesPage';
+import { CustomersPage } from './pages/CustomersPage';
 import { SettingsPage } from './pages/SettingsPage';
 
 const MainRouter: React.FC = () => {
@@ -15,8 +19,23 @@ const MainRouter: React.FC = () => {
 
   if (loading) {
     return (
-      <div style={{ display: 'flex', minHeight: '100vh', alignItems: 'center', justifyContent: 'center', fontWeight: 700 }}>
-        Cargando MI ALMACÉN POS...
+      <div
+        style={{
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 12,
+          minHeight: '100vh',
+          alignItems: 'center',
+          justifyContent: 'center',
+          background: 'var(--bg)',
+          color: 'var(--text)',
+        }}
+      >
+        <div className="brand-mark" style={{ width: 48, height: 48, fontSize: '1.3rem' }}>N</div>
+        <div style={{ fontWeight: 800, fontSize: '1.15rem', letterSpacing: '0.03em' }}>NEXORA POS</div>
+        <div style={{ fontSize: '0.88rem', color: 'var(--text-muted)' }}>
+          Tu comercio, más simple — Cargando...
+        </div>
       </div>
     );
   }
@@ -28,8 +47,12 @@ const MainRouter: React.FC = () => {
       {page === 'products' && <ProductsPage />}
       {page === 'inventory' && <InventoryPage />}
       {page === 'cash' && <CashPage />}
+      {page === 'suppliers' && <SuppliersPurchasesPage />}
+      {page === 'customers' && <CustomersPage />}
       {page === 'sales' && <SalesHistoryPage />}
       {page === 'reports' && <ReportsPage />}
+      {page === 'sync' && <SyncStatusPage />}
+      {page === 'studio' && <StudioAdminPage />}
       {page === 'settings' && <SettingsPage />}
     </Layout>
   );
