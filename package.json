@@ -32,11 +32,11 @@
     "@capacitor/ios": "^6.1.2",
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",
-    "@vitejs/plugin-react": "^4.3.3",
+    "@vitejs/plugin-react": "^4.7.0",
     "electron": "^32.2.0",
-    "electron-builder": "^25.1.8",
+    "electron-builder": "^26.18.0",
     "typescript": "^5.6.3",
-    "vite": "^5.4.10"
+    "vite": "^7.3.8"
   },
   "build": {
     "appId": "ar.mialmacen.pos",
