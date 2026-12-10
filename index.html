@@ -3,15 +3,31 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
-    <meta name="theme-color" content="#0f172a" />
-    <meta name="description" content="MI ALMACÉN POS - Sistema profesional de Punto de Venta offline-first para almacenes y kioscos en Argentina." />
+    <meta name="theme-color" content="#0b1f3a" />
+    <meta name="description" content="NEXORA POS — Tu comercio, más simple. Sistema profesional de Punto de Venta offline-first." />
     <meta name="apple-mobile-web-app-capable" content="yes" />
-    <meta name="apple-mobile-web-app-title" content="Mi Almacén" />
+    <meta name="apple-mobile-web-app-title" content="NEXORA POS" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem('nexora_theme');
+          var theme =
+            saved === 'dark' || saved === 'light'
+              ? saved
+              : window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches
+              ? 'dark'
+              : 'light';
+          document.documentElement.setAttribute('data-theme', theme);
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', theme === 'dark' ? '#071324' : '#0b1f3a');
+        } catch (e) {}
+      })();
+    </script>
     <link rel="manifest" href="./manifest.webmanifest" />
     <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png" />
     <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
-    <title>MI ALMACÉN POS</title>
+    <title>NEXORA POS — Tu comercio, más simple</title>
   </head>
   <body>
     <div id="root"></div>
