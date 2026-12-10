@@ -4,7 +4,7 @@ import { useApp } from '../context/AppContext';
 import {
   AuditLog,
   CASH_MOVEMENT_LABELS,
-  INVENTORY_MOVEMENT_LABELS,
+  INVENTORY_TYPE_LABELS,
   PAYMENT_METHOD_LABELS,
   PaymentMethod,
   InventoryMovement,
@@ -841,7 +841,7 @@ export const ReportsPage: React.FC = () => {
               <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', marginBottom: 10, fontSize: '0.85rem' }}>
                 {(Object.keys(inventoryReport.movementsByType) as InventoryMovement['type'][]).map((tp) => (
                   <span key={tp} className="badge badge-neutral">
-                    {INVENTORY_MOVEMENT_LABELS[tp]}: {inventoryReport.movementsByType[tp].count} ({inventoryReport.movementsByType[tp].units} u.)
+                    INVENTORY_TYPE_LABELS: {inventoryReport.movementsByType[tp].count} ({inventoryReport.movementsByType[tp].units} u.)
                   </span>
                 ))}
               </div>
