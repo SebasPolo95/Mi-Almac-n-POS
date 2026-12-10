@@ -1,48 +1,243 @@
-import { idbDelete, idbGetAll, idbPut } from '../db/indexedDb';
+import { idbDelete, idbGet, idbGetAll, idbPut } from '../db/indexedDb';
 import {
   AuditLog,
   CashMovement,
   CashSession,
+  Customer,
+  CustomerAccountMovement,
   InventoryMovement,
   Product,
+  Purchase,
   Sale,
+  SaleReturn,
   StoreSettings,
+  Supplier,
+  SupplierAccountMovement,
+  SyncMetaRecord,
   SyncQueueItem,
 } from '../types';
 import { isSupabaseConfigured, supabase } from '../services/supabaseClient';
+import {
+  BackendHttpError,
+  backendPullProducts,
+  backendSyncAuditLog,
+  backendSyncCashMovement,
+  backendSyncCashSession,
+  backendSyncInventoryMovement,
+  backendSyncPartialReturn,
+  backendSyncSale,
+  backendSyncSaleVoid,
+  backendSyncCustomerPayment,
+  backendSyncPurchase,
+  backendSyncStoreSettings,
+  backendSyncSupplierPayment,
+  backendUpsertCustomer,
+  backendUpsertProduct,
+  backendUpsertSupplier,
+  getBackendToken,
+  isSelfHostedBackendConfigured,
+} from '../services/posBackendClient';
+import { mergeRemoteProductWithLocal } from './syncMerge';
 
 export interface SyncRunResult {
   processed: number;
   succeeded: number;
   conflicts: number;
   failed: number;
+  recovered: number;
+  pulledProducts: number;
   message: string;
 }
 
-export async function runSyncQueue(): Promise<SyncRunResult> {
+async function setSyncMeta(key: string, value: string): Promise<void> {
+  const record: SyncMetaRecord = {
+    key,
+    value,
+    updated_at: new Date().toISOString(),
+  };
+  await idbPut('sync_meta', record);
+}
+
+export async function getSyncMetaMap(): Promise<Record<string, string>> {
+  const rows = await idbGetAll<SyncMetaRecord>('sync_meta');
+  const map: Record<string, string> = {};
+  for (const r of rows) map[r.key] = r.value;
+  return map;
+}
+
+/**
+ * Rescata registros locales con synced === false que pudieran haber quedado fuera
+ * de sync_queue por versiones anteriores o cierres abruptos.
+ */
+export async function recoverUnsyncedLocalRecords(): Promise<number> {
+  const [queue, sales, saleReturns, purchases, supMovs, custMovs, invMovs, cashSessions, cashMovs, auditLogs] = await Promise.all([
+    idbGetAll<SyncQueueItem>('sync_queue'),
+    idbGetAll<Sale>('sales'),
+    idbGetAll<SaleReturn>('sale_returns'),
+    idbGetAll<Purchase>('purchases'),
+    idbGetAll<SupplierAccountMovement>('supplier_movements'),
+    idbGetAll<CustomerAccountMovement>('customer_movements'),
+    idbGetAll<InventoryMovement>('inventory_movements'),
+    idbGetAll<CashSession>('cash_sessions'),
+    idbGetAll<CashMovement>('cash_movements'),
+    idbGetAll<AuditLog>('audit_logs'),
+  ]);
+
+  const existingTxIds = new Set(queue.map((q) => q.client_tx_id));
+  const now = new Date().toISOString();
+  let recovered = 0;
+
+  const enqueueIfMissing = async (
+    clientTxId: string,
+    entityType: SyncQueueItem['entity_type'],
+    payload: unknown
+  ) => {
+    if (!clientTxId || existingTxIds.has(clientTxId)) return;
+    existingTxIds.add(clientTxId);
+    const item: SyncQueueItem = {
+      id: clientTxId,
+      client_tx_id: clientTxId,
+      entity_type: entityType,
+      payload,
+      status: 'pending',
+      attempts: 0,
+      created_at: now,
+      updated_at: now,
+    };
+    await idbPut('sync_queue', item);
+    recovered++;
+  };
+
+  for (const s of sales) {
+    if (!s.synced) {
+      await enqueueIfMissing(s.client_tx_id, s.status === 'completed' ? 'sale' : 'sale_void', s);
+    }
+  }
+  for (const sr of saleReturns) {
+    if (!sr.synced) {
+      await enqueueIfMissing(sr.client_tx_id, 'sale_return', sr);
+    }
+  }
+  for (const pur of purchases) {
+    if (!pur.synced) {
+      await enqueueIfMissing(pur.client_tx_id, 'purchase', pur);
+    }
+  }
+  for (const sm of supMovs) {
+    if (!sm.synced && sm.type === 'payment' && !sm.purchase_id) {
+      await enqueueIfMissing(sm.client_tx_id, 'supplier_payment', sm);
+    }
+  }
+  for (const cm of custMovs) {
+    if (!cm.synced && cm.type === 'payment') {
+      await enqueueIfMissing(cm.client_tx_id, 'customer_payment', cm);
+    }
+  }
+  for (const m of invMovs) {
+    if (!m.synced) {
+      await enqueueIfMissing(m.client_tx_id, 'inventory_movement', m);
+    }
+  }
+  for (const cs of cashSessions) {
+    if (!cs.synced) {
+      await enqueueIfMissing(cs.client_tx_id, 'cash_session', cs);
+    }
+  }
+  for (const cm of cashMovs) {
+    if (!cm.synced) {
+      await enqueueIfMissing(cm.client_tx_id, 'cash_movement', cm);
+    }
+  }
+  for (const al of auditLogs) {
+    if (!al.synced) {
+      await enqueueIfMissing(al.client_tx_id, 'audit_log', al);
+    }
+  }
+
+  return recovered;
+}
+
+export async function pullCatalogIncremental(forceFull = false): Promise<number> {
+  if (!navigator.onLine) return 0;
+
+  const useSelfHosted = isSelfHostedBackendConfigured && Boolean(getBackendToken());
+  const useSupabase = !useSelfHosted && isSupabaseConfigured && Boolean(supabase);
+  if (!useSelfHosted && !useSupabase) return 0;
+
+  const [meta, queue, localProducts] = await Promise.all([
+    getSyncMetaMap(),
+    idbGetAll<SyncQueueItem>('sync_queue'),
+    idbGetAll<Product>('products'),
+  ]);
+
+  const localMap = new Map(localProducts.map((p) => [p.id, p]));
+  const updatedSince = forceFull ? undefined : meta.last_catalog_sync_at;
+
+  if (useSelfHosted) {
+    const { server_time, products } = await backendPullProducts(updatedSince);
+    for (const remote of products) {
+      const merged = mergeRemoteProductWithLocal(remote, localMap.get(remote.id), queue);
+      await idbPut('products', merged);
+    }
+    await setSyncMeta('last_catalog_sync_at', server_time);
+    return products.length;
+  }
+
+  if (useSupabase && supabase) {
+    let query = supabase.from('products').select('*');
+    if (updatedSince) {
+      query = query.gte('updated_at', updatedSince);
+    }
+    const { data, error } = await query;
+    if (error || !data) return 0;
+    for (const row of data) {
+      const remote = row as Product;
+      const merged = mergeRemoteProductWithLocal(remote, localMap.get(remote.id), queue);
+      await idbPut('products', merged);
+    }
+    await setSyncMeta('last_catalog_sync_at', new Date().toISOString());
+    return data.length;
+  }
+
+  return 0;
+}
+
+export async function runSyncQueue(options?: { forceFullPull?: boolean }): Promise<SyncRunResult> {
+  const recovered = await recoverUnsyncedLocalRecords();
+
   if (!navigator.onLine) {
     return {
       processed: 0,
       succeeded: 0,
       conflicts: 0,
       failed: 0,
+      recovered,
+      pulledProducts: 0,
       message: 'Sin conexión a internet. Las operaciones quedan resguardadas en IndexedDB.',
     };
   }
 
-  if (!isSupabaseConfigured || !supabase) {
+  const useSelfHosted = isSelfHostedBackendConfigured && Boolean(getBackendToken());
+  const useSupabase = !useSelfHosted && isSupabaseConfigured && Boolean(supabase);
+
+  if (!useSelfHosted && !useSupabase) {
     return {
       processed: 0,
       succeeded: 0,
       conflicts: 0,
       failed: 0,
-      message: 'Modo local activo (Supabase aún no configurado).',
+      recovered,
+      pulledProducts: 0,
+      message: 'Modo local activo (sin servidor remoto conectado).',
     };
   }
 
   const queue = await idbGetAll<SyncQueueItem>('sync_queue');
   const pending = queue
-    .filter((q) => q.status === 'pending' || q.status === 'error')
+    .filter((q) => {
+      const st = q.status as string;
+      return st === 'pending' || st === 'failed' || st === 'error' || st === 'processing' || st === 'syncing';
+    })
     .sort((a, b) => a.created_at.localeCompare(b.created_at));
 
   let succeeded = 0;
@@ -51,7 +246,141 @@ export async function runSyncQueue(): Promise<SyncRunResult> {
 
   for (const item of pending) {
     try {
-      await idbPut('sync_queue', { ...item, status: 'syncing', updated_at: new Date().toISOString() });
+      await idbPut('sync_queue', { ...item, status: 'processing', updated_at: new Date().toISOString() });
+
+      if (useSelfHosted) {
+        let confirmed = false;
+
+        if (item.entity_type === 'sale') {
+          const sale = item.payload as Sale & { allow_negative_stock?: boolean };
+          const res = await backendSyncSale(sale);
+          if (res.status === 'synced_with_stock_conflict' || res.status === 'synced_with_credit_conflict') {
+            conflicts++;
+            await idbPut('sync_queue', {
+              ...item,
+              status: 'conflict',
+              attempts: item.attempts + 1,
+              conflict_details: res.credit_conflict || res.conflicts,
+              last_error:
+                res.status === 'synced_with_credit_conflict'
+                  ? 'Venta sincronizada superando el límite de crédito del cliente. Revisar cuenta corriente.'
+                  : 'Venta sincronizada con diferencia de stock en servidor. Revisar stock.',
+              updated_at: new Date().toISOString(),
+            });
+            await idbPut('sales', { ...sale, synced: true });
+            continue;
+          }
+          await idbPut('sales', { ...sale, synced: true });
+          confirmed = true;
+        } else if (item.entity_type === 'sale_void') {
+          const sale = item.payload as Sale;
+          await backendSyncSaleVoid(sale);
+          await idbPut('sales', { ...sale, synced: true });
+          confirmed = true;
+        } else if (item.entity_type === 'sale_return') {
+          const ret = item.payload as SaleReturn;
+          try {
+            await backendSyncPartialReturn(ret);
+            await idbPut('sale_returns', { ...ret, synced: true });
+            confirmed = true;
+          } catch (err) {
+            if (err instanceof BackendHttpError && err.status === 409) {
+              conflicts++;
+              await idbPut('sync_queue', {
+                ...item,
+                status: 'conflict',
+                attempts: item.attempts + 1,
+                conflict_details: err.data,
+                last_error: err.message,
+                updated_at: new Date().toISOString(),
+              });
+              continue;
+            }
+            throw err;
+          }
+        } else if (item.entity_type === 'product_upsert') {
+          const localProd = item.payload as Product;
+          try {
+            const updatedRow = await backendUpsertProduct(localProd);
+            const currentLocal = await idbGet<Product>('products', localProd.id);
+            if (currentLocal) {
+              await idbPut('products', { ...currentLocal, version: updatedRow.version || (currentLocal.version || 1) + 1 });
+            }
+            confirmed = true;
+          } catch (err) {
+            if (err instanceof BackendHttpError && err.status === 409) {
+              conflicts++;
+              await idbPut('sync_queue', {
+                ...item,
+                status: 'conflict',
+                attempts: item.attempts + 1,
+                conflict_details: err.data,
+                last_error: err.message,
+                updated_at: new Date().toISOString(),
+              });
+              continue;
+            }
+            throw err;
+          }
+        } else if (item.entity_type === 'inventory_movement') {
+          const mov = item.payload as InventoryMovement;
+          await backendSyncInventoryMovement(mov);
+          await idbPut('inventory_movements', { ...mov, synced: true });
+          confirmed = true;
+        } else if (item.entity_type === 'cash_session') {
+          const session = item.payload as CashSession;
+          await backendSyncCashSession(session);
+          await idbPut('cash_sessions', { ...session, synced: true });
+          confirmed = true;
+        } else if (item.entity_type === 'cash_movement') {
+          const cm = item.payload as CashMovement;
+          await backendSyncCashMovement(cm);
+          await idbPut('cash_movements', { ...cm, synced: true });
+          confirmed = true;
+        } else if (item.entity_type === 'audit_log') {
+          const log = item.payload as AuditLog;
+          await backendSyncAuditLog(log);
+          await idbPut('audit_logs', { ...log, synced: true });
+          confirmed = true;
+        } else if (item.entity_type === 'store_settings') {
+          await backendSyncStoreSettings(item.payload as StoreSettings);
+          confirmed = true;
+        } else if (item.entity_type === 'supplier_upsert') {
+          await backendUpsertSupplier(item.payload as Supplier);
+          confirmed = true;
+        } else if (item.entity_type === 'purchase') {
+          const pur = item.payload as Purchase;
+          await backendSyncPurchase(pur);
+          await idbPut('purchases', { ...pur, synced: true });
+          confirmed = true;
+        } else if (item.entity_type === 'supplier_payment') {
+          const sm = item.payload as SupplierAccountMovement;
+          await backendSyncSupplierPayment(sm);
+          await idbPut('supplier_movements', { ...sm, synced: true });
+          confirmed = true;
+        } else if (item.entity_type === 'customer_upsert') {
+          await backendUpsertCustomer(item.payload as Customer);
+          confirmed = true;
+        } else if (item.entity_type === 'customer_payment') {
+          const cm = item.payload as CustomerAccountMovement;
+          await backendSyncCustomerPayment(cm);
+          await idbPut('customer_movements', { ...cm, synced: true });
+          confirmed = true;
+        }
+
+        if (!confirmed) {
+          throw new Error(`Operación sin manejador en Ruta A: ${item.entity_type}`);
+        }
+
+        await idbDelete('sync_queue', item.id);
+        succeeded++;
+        continue;
+      }
+
+      // RUTA B: Supabase
+      if (!supabase) continue;
+
+      let supabaseConfirmed = false;
 
       if (item.entity_type === 'sale') {
         const sale = item.payload as Sale & { allow_negative_stock?: boolean };
@@ -73,6 +402,7 @@ export async function runSyncQueue(): Promise<SyncRunResult> {
         }
 
         await idbPut('sales', { ...sale, synced: true });
+        supabaseConfirmed = true;
       } else if (item.entity_type === 'sale_void') {
         const sale = item.payload as Sale;
         const { error } = await supabase
@@ -81,10 +411,18 @@ export async function runSyncQueue(): Promise<SyncRunResult> {
           .eq('client_tx_id', sale.client_tx_id);
         if (error) throw error;
         await idbPut('sales', { ...sale, synced: true });
+        supabaseConfirmed = true;
+      } else if (item.entity_type === 'sale_return') {
+        const ret = item.payload as SaleReturn;
+        const { error } = await supabase.from('sale_returns').upsert(ret, { onConflict: 'client_tx_id' });
+        if (error) throw error;
+        await idbPut('sale_returns', { ...ret, synced: true });
+        supabaseConfirmed = true;
       } else if (item.entity_type === 'product_upsert') {
         const product = item.payload as Product;
         const { error } = await supabase.from('products').upsert(product, { onConflict: 'id' });
         if (error) throw error;
+        supabaseConfirmed = true;
       } else if (item.entity_type === 'inventory_movement') {
         const mov = item.payload as InventoryMovement;
         const { error } = await supabase
@@ -109,6 +447,7 @@ export async function runSyncQueue(): Promise<SyncRunResult> {
           );
         if (error) throw error;
         await idbPut('inventory_movements', { ...mov, synced: true });
+        supabaseConfirmed = true;
       } else if (item.entity_type === 'cash_session') {
         const session = item.payload as CashSession;
         const { error } = await supabase.from('cash_sessions').upsert(
@@ -130,6 +469,7 @@ export async function runSyncQueue(): Promise<SyncRunResult> {
         );
         if (error) throw error;
         await idbPut('cash_sessions', { ...session, synced: true });
+        supabaseConfirmed = true;
       } else if (item.entity_type === 'cash_movement') {
         const cm = item.payload as CashMovement;
         const { error } = await supabase.from('cash_movements').upsert(
@@ -148,6 +488,7 @@ export async function runSyncQueue(): Promise<SyncRunResult> {
         );
         if (error) throw error;
         await idbPut('cash_movements', { ...cm, synced: true });
+        supabaseConfirmed = true;
       } else if (item.entity_type === 'audit_log') {
         const log = item.payload as AuditLog;
         const { error } = await supabase.from('audit_logs').upsert(
@@ -165,6 +506,7 @@ export async function runSyncQueue(): Promise<SyncRunResult> {
         );
         if (error) throw error;
         await idbPut('audit_logs', { ...log, synced: true });
+        supabaseConfirmed = true;
       } else if (item.entity_type === 'store_settings') {
         const st = item.payload as StoreSettings;
         const { error } = await supabase.from('store_settings').upsert({
@@ -178,9 +520,13 @@ export async function runSyncQueue(): Promise<SyncRunResult> {
           updated_at: st.updated_at,
         });
         if (error) throw error;
+        supabaseConfirmed = true;
       }
 
-      // Confirmada la recepción en el servidor, eliminamos de la cola pendiente
+      if (!supabaseConfirmed) {
+        throw new Error(`Operación sin manejador en Supabase: ${item.entity_type}`);
+      }
+
       await idbDelete('sync_queue', item.id);
       succeeded++;
     } catch (err) {
@@ -188,7 +534,7 @@ export async function runSyncQueue(): Promise<SyncRunResult> {
       const message = err instanceof Error ? err.message : 'Error de red o servidor';
       await idbPut('sync_queue', {
         ...item,
-        status: 'error',
+        status: 'failed',
         attempts: item.attempts + 1,
         last_error: message,
         updated_at: new Date().toISOString(),
@@ -196,24 +542,32 @@ export async function runSyncQueue(): Promise<SyncRunResult> {
     }
   }
 
+  let pulledProducts = 0;
+  try {
+    pulledProducts = await pullCatalogIncremental(Boolean(options?.forceFullPull));
+    await setSyncMeta('last_sync_at', new Date().toISOString());
+    await setSyncMeta('last_sync_error', failed > 0 ? `${failed} operación(es) con error.` : '');
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Error al descargar catálogo';
+    await setSyncMeta('last_sync_error', msg);
+  }
+
   return {
     processed: pending.length,
     succeeded,
     conflicts,
     failed,
+    recovered,
+    pulledProducts,
     message:
       pending.length === 0
-        ? 'Todo sincronizado.'
-        : `Sincronizadas: ${succeeded}, Conflictos: ${conflicts}, Pendientes por error: ${failed}.`,
+        ? pulledProducts > 0
+          ? `Catálogo actualizado (${pulledProducts} productos).`
+          : 'Todo sincronizado.'
+        : `Sincronizadas: ${succeeded}, Conflictos: ${conflicts}, Fallidas: ${failed}.`,
   };
 }
 
 export async function pullCatalogFromSupabase(): Promise<number> {
-  if (!navigator.onLine || !isSupabaseConfigured || !supabase) return 0;
-  const { data, error } = await supabase.from('products').select('*');
-  if (error || !data) return 0;
-  for (const row of data) {
-    await idbPut('products', row as Product);
-  }
-  return data.length;
+  return pullCatalogIncremental(true);
 }
