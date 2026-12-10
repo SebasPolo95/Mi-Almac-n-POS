@@ -1,19 +1,27 @@
-export type UserRole = 'admin' | 'cajero' | 'repositor';
+export type UserRole = 'admin' | 'encargado' | 'cajero' | 'repositor' | 'auditor';
 
 export interface UserProfile {
   id: string;
   full_name: string;
   email: string;
   role: UserRole;
+  has_pin?: boolean;
+  pin_hash?: string;
+  pin_salt?: string;
+  failed_pin_attempts?: number;
+  pin_locked_until?: string | null;
   active: boolean;
 }
+
+export type SafeUserProfile = Omit<UserProfile, 'pin_hash' | 'pin_salt'>;
 
 export type PaymentMethod =
   | 'efectivo'
   | 'transferencia'
   | 'mercadopago'
   | 'debito'
-  | 'credito';
+  | 'credito'
+  | 'cuenta_corriente';
 
 export const PAYMENT_METHOD_LABELS: Record<PaymentMethod, string> = {
   efectivo: 'Efectivo',
@@ -21,6 +29,7 @@ export const PAYMENT_METHOD_LABELS: Record<PaymentMethod, string> = {
   mercadopago: 'Mercado Pago',
   debito: 'Tarjeta de Débito',
   credito: 'Tarjeta de Crédito',
+  cuenta_corriente: 'Cuenta Corriente (Fiado)',
 };
 
 export interface StoreSettings {
@@ -43,16 +52,22 @@ export interface Product {
   category: string;
   cost_price: number;
   sale_price: number;
+  /** Margen bruto sobre venta: ((venta - costo) / venta) * 100 */
   margin_percent: number;
+  /** Recargo sobre costo (markup): ((venta - costo) / costo) * 100 */
+  markup_percent?: number;
   stock: number;
   min_stock: number;
   supplier: string;
+  is_favorite?: boolean;
   active: boolean;
+  version?: number;
   created_at: string;
   updated_at: string;
 }
 
 export interface SaleItem {
+  id?: string;
   product_id: string;
   product_name: string;
   barcode?: string;
@@ -75,6 +90,8 @@ export interface Sale {
   client_tx_id: string;
   receipt_number: string;
   cash_session_id: string | null;
+  customer_id?: string | null;
+  customer_name?: string;
   items: SaleItem[];
   payments: SalePayment[];
   subtotal: number;
@@ -84,6 +101,34 @@ export interface Sale {
   change_given: number;
   status: SaleStatus;
   void_reason?: string;
+  user_name: string;
+  device_id: string;
+  synced: boolean;
+  created_at: string;
+}
+
+export interface SaleReturnItem {
+  sale_item_id: string;
+  sale_id: string;
+  product_id: string;
+  product_name: string;
+  quantity: number;
+  unit_price: number;
+  unit_cost: number;
+  discount: number;
+  refund_amount: number;
+}
+
+export interface SaleReturn {
+  id: string;
+  client_tx_id: string;
+  sale_id: string;
+  receipt_number: string;
+  items: SaleReturnItem[];
+  total_refund: number;
+  credit_refund_amount?: number;
+  cash_refund_amount?: number;
+  reason: string;
   user_name: string;
   device_id: string;
   synced: boolean;
@@ -125,9 +170,32 @@ export interface InventoryMovement {
   created_at: string;
 }
 
+export interface CashCloseSnapshot {
+  session_id: string;
+  device_id: string;
+  opened_by: string;
+  opened_at: string;
+  closed_by: string;
+  closed_at: string;
+  opening_amount: number;
+  sales_count: number;
+  sales_total: number;
+  cash_sales_net: number;
+  electronic_total: number;
+  payments_by_method: Record<PaymentMethod, number>;
+  manual_income_total: number;
+  manual_expense_total: number;
+  manual_withdrawal_total: number;
+  expected_cash: number;
+  counted_cash: number;
+  difference: number;
+  notes?: string;
+}
+
 export interface CashSession {
   id: string;
   client_tx_id: string;
+  device_id?: string;
   opened_by: string;
   opened_at: string;
   opening_amount: number;
@@ -136,6 +204,7 @@ export interface CashSession {
   expected_cash?: number;
   counted_cash?: number;
   difference?: number;
+  close_snapshot?: CashCloseSnapshot;
   status: 'open' | 'closed';
   notes?: string;
   synced: boolean;
@@ -157,6 +226,7 @@ export interface CashMovement {
   amount: number;
   payment_method: PaymentMethod;
   reason: string;
+  device_id?: string;
   user_name: string;
   synced: boolean;
   created_at: string;
@@ -166,7 +236,7 @@ export interface AuditLog {
   id: string;
   client_tx_id: string;
   action: string;
-  entity_type: 'product' | 'sale' | 'inventory' | 'cash' | 'settings' | 'auth';
+  entity_type: 'product' | 'sale' | 'inventory' | 'cash' | 'settings' | 'auth' | 'supplier' | 'purchase' | 'customer';
   entity_id: string;
   details: Record<string, unknown>;
   user_name: string;
@@ -177,14 +247,20 @@ export interface AuditLog {
 export type SyncEntityType =
   | 'sale'
   | 'sale_void'
+  | 'sale_return'
   | 'product_upsert'
   | 'inventory_movement'
   | 'cash_session'
   | 'cash_movement'
   | 'audit_log'
-  | 'store_settings';
+  | 'store_settings'
+  | 'supplier_upsert'
+  | 'purchase'
+  | 'supplier_payment'
+  | 'customer_upsert'
+  | 'customer_payment';
 
-export type SyncStatus = 'pending' | 'syncing' | 'error' | 'conflict';
+export type SyncStatus = 'pending' | 'processing' | 'synced' | 'failed' | 'conflict';
 
 export interface SyncQueueItem {
   id: string;
@@ -204,7 +280,114 @@ export type AppPage =
   | 'pos'
   | 'products'
   | 'inventory'
+  | 'suppliers'
+  | 'customers'
   | 'cash'
   | 'sales'
   | 'reports'
+  | 'sync'
+  | 'studio'
   | 'settings';
+
+export interface SyncMetaRecord {
+  key: string;
+  value: string;
+  updated_at: string;
+}
+
+export interface Supplier {
+  id: string;
+  name: string;
+  cuit: string;
+  phone: string;
+  email: string;
+  address: string;
+  balance: number;
+  notes: string;
+  active: boolean;
+  version?: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PurchaseItem {
+  id: string;
+  product_id: string;
+  product_name: string;
+  quantity: number;
+  unit_cost: number;
+  subtotal: number;
+}
+
+export interface Purchase {
+  id: string;
+  client_tx_id: string;
+  supplier_id: string;
+  supplier_name: string;
+  invoice_number: string;
+  items: PurchaseItem[];
+  total: number;
+  initial_payment: number;
+  initial_payment_method: Exclude<PaymentMethod, 'cuenta_corriente'>;
+  cash_session_id?: string | null;
+  notes: string;
+  device_id: string;
+  user_name: string;
+  synced: boolean;
+  created_at: string;
+}
+
+export interface SupplierAccountMovement {
+  id: string;
+  client_tx_id: string;
+  supplier_id: string;
+  type: 'charge' | 'payment' | 'adjustment';
+  amount: number;
+  previous_balance: number;
+  new_balance: number;
+  payment_method: Exclude<PaymentMethod, 'cuenta_corriente'>;
+  purchase_id?: string | null;
+  cash_session_id?: string | null;
+  reason: string;
+  due_date?: string | null;
+  device_id: string;
+  user_name: string;
+  synced: boolean;
+  created_at: string;
+}
+
+export interface Customer {
+  id: string;
+  name: string;
+  dni_cuit: string;
+  phone: string;
+  email: string;
+  address: string;
+  credit_limit: number;
+  credit_due_days?: number;
+  balance: number;
+  notes: string;
+  active: boolean;
+  version?: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CustomerAccountMovement {
+  id: string;
+  client_tx_id: string;
+  customer_id: string;
+  type: 'charge' | 'payment' | 'credit_return' | 'adjustment';
+  amount: number;
+  previous_balance: number;
+  new_balance: number;
+  payment_method: PaymentMethod;
+  sale_id?: string | null;
+  return_id?: string | null;
+  cash_session_id?: string | null;
+  reason: string;
+  device_id: string;
+  user_name: string;
+  synced: boolean;
+  created_at: string;
+}
