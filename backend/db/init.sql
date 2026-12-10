@@ -370,6 +370,7 @@ CREATE TABLE IF NOT EXISTS movimientos_proveedor (
   metodo_pago TEXT DEFAULT 'efectivo',
   compra_id UUID REFERENCES compras(id),
   sesion_caja_id UUID REFERENCES sesiones_caja(id),
+  fecha_vencimiento TIMESTAMPTZ,
   motivo TEXT NOT NULL DEFAULT '',
   fecha_vencimiento TIMESTAMPTZ,
   device_id TEXT NOT NULL DEFAULT '',
