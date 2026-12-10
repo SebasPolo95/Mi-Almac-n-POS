@@ -90,9 +90,15 @@ jobs:
             grep -q "0 3 \* \* \* /usr/local/bin/node /app/dist/backupCli.js" /etc/crontabs/root &&
             date
           '
-          docker exec pos_backup_cron /usr/local/bin/node /app/dist/backupCli.js >> /tmp/cli_out.log 2>&1 || true
-          docker exec pos_backup_cron sh -c '/usr/local/bin/node /app/dist/backupCli.js >> /backups/backup-cron.log 2>&1'
+          if ! docker exec pos_backup_cron sh -c '/usr/local/bin/node /app/dist/backupCli.js >> /backups/backup-cron.log 2>&1'; then
+            echo "=== /backups/backup-cron.log ==="
+            docker exec pos_backup_cron cat /backups/backup-cron.log || true
+            echo "=== docker compose logs minio ==="
+            docker compose logs minio --tail=50 || true
+            exit 1
+          fi
           docker exec pos_backup_cron test -s /backups/backup-cron.log
+          docker exec pos_backup_cron cat /backups/backup-cron.log
           docker compose restart backup-cron
           sleep 3
           docker exec pos_backup_cron pgrep -x crond >/dev/null
