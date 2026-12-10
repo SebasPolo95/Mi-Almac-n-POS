@@ -72,7 +72,11 @@ jobs:
 
       - name: Construir y levantar servicios Docker reales
         run: |
-          docker compose up -d --build
+          if ! docker compose up -d --build; then
+            echo "=== docker compose logs postgres ==="
+            docker compose logs postgres --tail=80 || true
+            exit 1
+          fi
           for i in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:4000/health >/dev/null 2>&1; then
               echo "Backend saludable en intento $i"
