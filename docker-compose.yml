@@ -39,7 +39,7 @@ services:
       - "127.0.0.1:6432:5432"
 
   minio:
-    image: minio/minio:latest
+    image: cgr.dev/chainguard/minio:latest
     container_name: pos_minio
     restart: unless-stopped
     command: server /data --console-address ":9001"
