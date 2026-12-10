@@ -1,28 +1,47 @@
 import React, { useMemo, useRef, useState } from 'react';
-import { Plus, Download, Upload, Edit2, Power, Search } from 'lucide-react';
+import { Plus, Download, Upload, Edit2, Power, Search, Star } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { Product } from '../types';
-import { toggleProductActive, upsertProduct } from '../db/repository';
+import { toggleProductActive, toggleProductFavorite, upsertProduct } from '../db/repository';
+import { searchProducts } from '../utils/search';
 import {
-  calculateMarginPercent,
-  calculateSalePriceFromMargin,
+  calculateGrossMarginPercent,
+  calculateMarkupPercent,
+  calculateSalePriceFromMarkup,
   formatARS,
   generateUUID,
 } from '../utils/format';
 import { downloadCSV, exportProductsToCSV, parseProductsCSV } from '../utils/csv';
 
-const EMPTY_FORM = {
+interface ProductFormState {
+  id: string;
+  name: string;
+  barcode: string;
+  internal_code: string;
+  category: string;
+  cost_price: string;
+  sale_price: string;
+  margin_percent: string;
+  stock: string;
+  min_stock: string;
+  supplier: string;
+  is_favorite: boolean;
+  active: boolean;
+}
+
+const EMPTY_FORM: ProductFormState = {
   id: '',
   name: '',
   barcode: '',
   internal_code: '',
   category: 'Almacén',
-  cost_price: 0,
-  sale_price: 0,
-  margin_percent: 30,
-  stock: 0,
-  min_stock: 5,
+  cost_price: '',
+  sale_price: '',
+  margin_percent: '30',
+  stock: '',
+  min_stock: '5',
   supplier: '',
+  is_favorite: false,
   active: true,
 };
 
@@ -30,22 +49,12 @@ export const ProductsPage: React.FC = () => {
   const { products, currentUser, permissions, refreshData, triggerSync, notify } = useApp();
   const [search, setSearch] = useState('');
   const [showInactive, setShowInactive] = useState(false);
-  const [editing, setEditing] = useState<typeof EMPTY_FORM | null>(null);
+  const [editing, setEditing] = useState<ProductFormState | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return products.filter((p) => {
-      if (!showInactive && !p.active) return false;
-      if (!q) return true;
-      return (
-        p.name.toLowerCase().includes(q) ||
-        p.barcode.toLowerCase().includes(q) ||
-        p.internal_code.toLowerCase().includes(q) ||
-        p.category.toLowerCase().includes(q) ||
-        p.supplier.toLowerCase().includes(q)
-      );
-    });
+    const base = showInactive ? products : products.filter((p) => p.active);
+    return searchProducts(base, search, { limit: base.length || 200 });
   }, [products, search, showInactive]);
 
   const handleOpenNew = () => {
@@ -53,7 +62,21 @@ export const ProductsPage: React.FC = () => {
   };
 
   const handleOpenEdit = (p: Product) => {
-    setEditing({ ...p });
+    setEditing({
+      id: p.id,
+      name: p.name,
+      barcode: p.barcode,
+      internal_code: p.internal_code,
+      category: p.category,
+      cost_price: p.cost_price ? String(p.cost_price) : '',
+      sale_price: p.sale_price ? String(p.sale_price) : '',
+      margin_percent: String(p.markup_percent ?? calculateMarkupPercent(p.cost_price, p.sale_price)),
+      stock: p.stock ? String(p.stock) : '',
+      min_stock: String(p.min_stock),
+      supplier: p.supplier,
+      is_favorite: Boolean(p.is_favorite),
+      active: p.active,
+    });
   };
 
   const handleSave = async (e: React.FormEvent) => {
@@ -72,11 +95,12 @@ export const ProductsPage: React.FC = () => {
           barcode: editing.barcode.trim(),
           internal_code: editing.internal_code.trim(),
           category: editing.category.trim() || 'General',
-          cost_price: Number(editing.cost_price) || 0,
-          sale_price: Number(editing.sale_price) || 0,
-          stock: Number(editing.stock) || 0,
-          min_stock: Number(editing.min_stock) || 0,
+          cost_price: Number(editing.cost_price.replace(',', '.')) || 0,
+          sale_price: Number(editing.sale_price.replace(',', '.')) || 0,
+          stock: Number(editing.stock.replace(',', '.')) || 0,
+          min_stock: Number(editing.min_stock.replace(',', '.')) || 0,
           supplier: editing.supplier.trim(),
+          is_favorite: editing.is_favorite,
           active: editing.active,
         },
         currentUser?.full_name || 'Admin'
@@ -118,7 +142,7 @@ export const ProductsPage: React.FC = () => {
       <div className="card" style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between' }}>
         <div style={{ display: 'flex', gap: 10, flex: 1, minWidth: 240 }}>
           <div style={{ position: 'relative', flex: 1 }}>
-            <Search size={18} style={{ position: 'absolute', left: 12, top: 13, color: '#64748b' }} />
+            <Search size={18} style={{ position: 'absolute', left: 12, top: 13, color: 'var(--text-muted)' }} />
             <input
               className="input"
               style={{ paddingLeft: 38 }}
@@ -173,8 +197,8 @@ export const ProductsPage: React.FC = () => {
                 <th>Producto</th>
                 <th>Cód. Barras / Int.</th>
                 <th>Categoría</th>
-                <th className="text-right">Costo</th>
-                <th className="text-right">Margen</th>
+                {permissions.canViewCosts && <th className="text-right">Costo</th>}
+                {permissions.canViewCosts && <th className="text-right">Margen</th>}
                 <th className="text-right">Venta</th>
                 <th className="text-right">Stock</th>
                 <th>Estado</th>
@@ -184,7 +208,7 @@ export const ProductsPage: React.FC = () => {
             <tbody>
               {filtered.length === 0 ? (
                 <tr>
-                  <td colSpan={9} style={{ textAlign: 'center', color: 'var(--text-muted)', padding: 24 }}>
+                  <td colSpan={permissions.canViewCosts ? 9 : 7} style={{ textAlign: 'center', color: 'var(--text-muted)', padding: 24 }}>
                     No se encontraron productos.
                   </td>
                 </tr>
@@ -208,8 +232,13 @@ export const ProductsPage: React.FC = () => {
                       )}
                     </td>
                     <td>{p.category}</td>
-                    <td className="text-right">{formatARS(p.cost_price)}</td>
-                    <td className="text-right">{p.margin_percent}%</td>
+                    {permissions.canViewCosts && <td className="text-right">{formatARS(p.cost_price)}</td>}
+                    {permissions.canViewCosts && (
+                      <td className="text-right" style={{ fontSize: '0.8rem' }}>
+                        <div>Margen: <strong>{p.margin_percent}%</strong></div>
+                        <div style={{ color: 'var(--text-muted)' }}>Recargo: {p.markup_percent ?? calculateMarkupPercent(p.cost_price, p.sale_price)}%</div>
+                      </td>
+                    )}
                     <td className="text-right"><strong>{formatARS(p.sale_price)}</strong></td>
                     <td className="text-right">
                       <span
@@ -231,6 +260,19 @@ export const ProductsPage: React.FC = () => {
                     </td>
                     <td className="text-right">
                       <div style={{ display: 'inline-flex', gap: 6 }}>
+                        <button
+                          className="btn btn-outline"
+                          style={{ minHeight: 34, padding: '4px 10px', color: p.is_favorite ? 'var(--warning)' : undefined }}
+                          disabled={!permissions.canEditPrices}
+                          onClick={async () => {
+                            await toggleProductFavorite(p.id, !p.is_favorite);
+                            await refreshData();
+                            if (navigator.onLine) triggerSync();
+                          }}
+                          title={p.is_favorite ? 'Quitar de favoritos' : 'Marcar como favorito'}
+                        >
+                          <Star size={14} fill={p.is_favorite ? 'var(--warning)' : 'none'} />
+                        </button>
                         <button
                           className="btn btn-outline"
                           style={{ minHeight: 34, padding: '4px 10px' }}
@@ -280,6 +322,17 @@ export const ProductsPage: React.FC = () => {
                 />
               </div>
 
+              <div style={{ gridColumn: '1 / -1' }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.88rem', cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={editing.is_favorite}
+                    onChange={(e) => setEditing({ ...editing, is_favorite: e.target.checked })}
+                  />
+                  Destacar como producto favorito en el POS
+                </label>
+              </div>
+
               <div>
                 <label className="label">Código de barras</label>
                 <input
@@ -320,45 +373,57 @@ export const ProductsPage: React.FC = () => {
                 <label className="label">Precio de costo ($ ARS)</label>
                 <input
                   type="number"
+                  inputMode="decimal"
                   step="0.01"
                   min={0}
                   className="input"
+                  placeholder="0.00"
                   value={editing.cost_price}
                   onChange={(e) => {
-                    const cost = Number(e.target.value) || 0;
-                    const sale = calculateSalePriceFromMargin(cost, editing.margin_percent);
-                    setEditing({ ...editing, cost_price: cost, sale_price: sale });
+                    const raw = e.target.value;
+                    const cost = Number(raw.replace(',', '.')) || 0;
+                    const margin = Number(editing.margin_percent.replace(',', '.')) || 0;
+                    const sale = cost > 0 ? String(calculateSalePriceFromMarkup(cost, margin)) : editing.sale_price;
+                    setEditing({ ...editing, cost_price: raw, sale_price: sale });
                   }}
                 />
               </div>
 
               <div>
-                <label className="label">Margen de ganancia (%)</label>
+                <label className="label">Recargo sobre costo (%)</label>
                 <input
                   type="number"
+                  inputMode="decimal"
                   step="0.1"
                   className="input"
+                  placeholder="30"
                   value={editing.margin_percent}
                   onChange={(e) => {
-                    const margin = Number(e.target.value) || 0;
-                    const sale = calculateSalePriceFromMargin(editing.cost_price, margin);
-                    setEditing({ ...editing, margin_percent: margin, sale_price: sale });
+                    const raw = e.target.value;
+                    const cost = Number(editing.cost_price.replace(',', '.')) || 0;
+                    const margin = Number(raw.replace(',', '.')) || 0;
+                    const sale = cost > 0 ? String(calculateSalePriceFromMarkup(cost, margin)) : editing.sale_price;
+                    setEditing({ ...editing, margin_percent: raw, sale_price: sale });
                   }}
                 />
               </div>
 
               <div>
-                <label className="label">Precio de venta ($ ARS)</label>
+                <label className="label">Precio de venta ($ ARS) — Margen bruto: {calculateGrossMarginPercent(Number(editing.cost_price.replace(',', '.')) || 0, Number(editing.sale_price.replace(',', '.')) || 0)}%</label>
                 <input
                   type="number"
+                  inputMode="decimal"
                   step="0.01"
                   min={0}
                   className="input"
+                  placeholder="0.00"
                   value={editing.sale_price}
                   onChange={(e) => {
-                    const sale = Number(e.target.value) || 0;
-                    const margin = calculateMarginPercent(editing.cost_price, sale);
-                    setEditing({ ...editing, sale_price: sale, margin_percent: margin });
+                    const raw = e.target.value;
+                    const cost = Number(editing.cost_price.replace(',', '.')) || 0;
+                    const sale = Number(raw.replace(',', '.')) || 0;
+                    const margin = String(calculateMarkupPercent(cost, sale));
+                    setEditing({ ...editing, sale_price: raw, margin_percent: margin });
                   }}
                 />
               </div>
@@ -367,10 +432,12 @@ export const ProductsPage: React.FC = () => {
                 <label className="label">Stock actual</label>
                 <input
                   type="number"
+                  inputMode="decimal"
                   step="0.001"
                   className="input"
+                  placeholder="0"
                   value={editing.stock}
-                  onChange={(e) => setEditing({ ...editing, stock: Number(e.target.value) || 0 })}
+                  onChange={(e) => setEditing({ ...editing, stock: e.target.value })}
                 />
               </div>
 
@@ -378,11 +445,13 @@ export const ProductsPage: React.FC = () => {
                 <label className="label">Stock mínimo (alerta)</label>
                 <input
                   type="number"
+                  inputMode="decimal"
                   step="0.001"
                   min={0}
                   className="input"
+                  placeholder="5"
                   value={editing.min_stock}
-                  onChange={(e) => setEditing({ ...editing, min_stock: Number(e.target.value) || 0 })}
+                  onChange={(e) => setEditing({ ...editing, min_stock: e.target.value })}
                 />
               </div>
             </div>

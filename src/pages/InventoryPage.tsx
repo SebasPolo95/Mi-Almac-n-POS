@@ -18,9 +18,9 @@ export const InventoryPage: React.FC = () => {
 
   const [selectedProductId, setSelectedProductId] = useState('');
   const [movementType, setMovementType] = useState<InventoryMovementType>('purchase');
-  const [quantity, setQuantity] = useState<number>(1);
-  const [countedStock, setCountedStock] = useState<number>(0);
-  const [unitCost, setUnitCost] = useState<number>(0);
+  const [quantity, setQuantity] = useState<string>('1');
+  const [countedStock, setCountedStock] = useState<string>('');
+  const [unitCost, setUnitCost] = useState<string>('');
   const [supplier, setSupplier] = useState('');
   const [reason, setReason] = useState('');
   const [authorizedNegative, setAuthorizedNegative] = useState(false);
@@ -46,21 +46,30 @@ export const InventoryPage: React.FC = () => {
       return;
     }
 
-    let delta = quantity;
+    const qtyNum = Number(quantity.replace(',', '.')) || 0;
+    const countedNum = Number(countedStock.replace(',', '.')) || 0;
+    const costNum = Number(unitCost.replace(',', '.')) || 0;
+
+    let delta = qtyNum;
     let finalReason = reason.trim();
 
     if (movementType === 'exit') {
-      delta = -Math.abs(quantity);
-      if (!finalReason) finalReason = 'Salida / Merma de mercadería';
+      delta = -Math.abs(qtyNum);
+      if (!finalReason) {
+        notify('Debe indicar el motivo obligatorio para salidas o mermas.', 'error');
+        return;
+      }
     } else if (movementType === 'adjustment') {
-      // Control de diferencias: diferencia entre conteo físico y stock sistema
-      delta = Number((countedStock - selectedProduct.stock).toFixed(3));
-      if (!finalReason) finalReason = `Control de diferencias (Contado: ${countedStock})`;
+      delta = Number((countedNum - selectedProduct.stock).toFixed(3));
+      if (!finalReason) {
+        notify('Debe indicar el motivo obligatorio para ajustes de inventario.', 'error');
+        return;
+      }
     } else if (movementType === 'purchase') {
-      delta = Math.abs(quantity);
+      delta = Math.abs(qtyNum);
       if (!finalReason) finalReason = `Compra a proveedor ${supplier || ''}`.trim();
     } else {
-      delta = Math.abs(quantity);
+      delta = Math.abs(qtyNum);
       if (!finalReason) finalReason = 'Entrada de mercadería';
     }
 
@@ -71,14 +80,14 @@ export const InventoryPage: React.FC = () => {
         quantityDelta: delta,
         reason: finalReason,
         userName: currentUser?.full_name || 'Usuario',
-        unitCost: movementType === 'purchase' && unitCost > 0 ? unitCost : undefined,
+        unitCost: movementType === 'purchase' && costNum > 0 ? costNum : undefined,
         supplier: supplier.trim() || undefined,
         authorizedNegative: permissions.canAuthorizeNegativeStock && authorizedNegative,
       });
 
-      setQuantity(1);
+      setQuantity('1');
       setReason('');
-      setUnitCost(0);
+      setUnitCost('');
       setAuthorizedNegative(false);
       await refreshData();
       if (navigator.onLine) triggerSync();
@@ -88,14 +97,16 @@ export const InventoryPage: React.FC = () => {
     }
   };
 
+  const countedNumPreview = Number(countedStock.replace(',', '.')) || 0;
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       {lowStock.length > 0 && (
-        <div className="card" style={{ background: '#fffbeb', borderColor: '#fbbf24' }}>
-          <strong style={{ display: 'flex', alignItems: 'center', gap: 8, color: '#92400e' }}>
+        <div className="alert alert-warning" style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 6 }}>
+          <strong style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <AlertTriangle size={18} /> Alerta de stock mínimo ({lowStock.length} productos)
           </strong>
-          <div style={{ fontSize: '0.86rem', color: '#78350f', marginTop: 6 }}>
+          <div style={{ fontSize: '0.86rem' }}>
             {lowStock.map((p) => `${p.name} (${p.stock}/${p.min_stock})`).join(' • ')}
           </div>
         </div>
@@ -128,8 +139,8 @@ export const InventoryPage: React.FC = () => {
                 setSelectedProductId(e.target.value);
                 const found = products.find((p) => p.id === e.target.value);
                 if (found) {
-                  setCountedStock(found.stock);
-                  setUnitCost(found.cost_price);
+                  setCountedStock(found.stock ? String(found.stock) : '');
+                  setUnitCost(found.cost_price ? String(found.cost_price) : '');
                   setSupplier(found.supplier);
                 }
               }}
@@ -151,14 +162,16 @@ export const InventoryPage: React.FC = () => {
               </label>
               <input
                 type="number"
+                inputMode="decimal"
                 step="0.001"
                 className="input"
+                placeholder="0"
                 value={countedStock}
-                onChange={(e) => setCountedStock(Number(e.target.value) || 0)}
+                onChange={(e) => setCountedStock(e.target.value)}
               />
               {selectedProduct && (
                 <div style={{ fontSize: '0.82rem', color: 'var(--text-muted)', marginTop: 4 }}>
-                  Diferencia calculada: <strong>{(countedStock - selectedProduct.stock).toFixed(3)}</strong>
+                  Diferencia calculada: <strong>{(countedNumPreview - selectedProduct.stock).toFixed(3)}</strong>
                 </div>
               )}
             </div>
@@ -167,11 +180,13 @@ export const InventoryPage: React.FC = () => {
               <label className="label">Cantidad</label>
               <input
                 type="number"
+                inputMode="decimal"
                 step="0.001"
                 min={0.001}
                 className="input"
+                placeholder="Ej: 10"
                 value={quantity}
-                onChange={(e) => setQuantity(Number(e.target.value) || 0)}
+                onChange={(e) => setQuantity(e.target.value)}
                 required
               />
             </div>
@@ -183,11 +198,13 @@ export const InventoryPage: React.FC = () => {
                 <label className="label">Costo unitario ($ ARS)</label>
                 <input
                   type="number"
+                  inputMode="decimal"
                   step="0.01"
                   min={0}
                   className="input"
+                  placeholder="0.00"
                   value={unitCost}
-                  onChange={(e) => setUnitCost(Number(e.target.value) || 0)}
+                  onChange={(e) => setUnitCost(e.target.value)}
                 />
               </div>
               <div>
@@ -202,9 +219,14 @@ export const InventoryPage: React.FC = () => {
           )}
 
           <div>
-            <label className="label">Motivo / Observación</label>
+            <label className="label">
+              {movementType === 'exit' || movementType === 'adjustment'
+                ? 'Motivo obligatorio *'
+                : 'Motivo / Observación'}
+            </label>
             <input
               className="input"
+              required={movementType === 'exit' || movementType === 'adjustment'}
               placeholder="Ej: Factura remito #123, rotura en depósito, conteo semanal..."
               value={reason}
               onChange={(e) => setReason(e.target.value)}

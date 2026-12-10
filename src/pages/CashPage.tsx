@@ -1,14 +1,15 @@
 import React, { useMemo, useState } from 'react';
-import { LockOpen, Lock, PlusCircle, MinusCircle } from 'lucide-react';
+import { LockOpen, Lock, PlusCircle, MinusCircle, Printer } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import {
   CASH_MOVEMENT_LABELS,
   CashMovementType,
-  PAYMENT_METHOD_LABELS,
+  CashSession,
   PaymentMethod,
 } from '../types';
 import { addCashMovement, closeCashSession, openCashSession } from '../db/repository';
 import { formatARS, formatDateTimeAR } from '../utils/format';
+import { CashCloseModal } from '../components/CashCloseModal';
 
 export const CashPage: React.FC = () => {
   const {
@@ -17,6 +18,7 @@ export const CashPage: React.FC = () => {
     cashSessions,
     cashMovements,
     sales,
+    settings,
     currentUser,
     permissions,
     refreshData,
@@ -24,13 +26,17 @@ export const CashPage: React.FC = () => {
     notify,
   } = useApp();
 
-  const [openingAmount, setOpeningAmount] = useState<number>(0);
-  const [countedCash, setCountedCash] = useState<number>(0);
+  // Usamos strings para que nunca aparezca un "0" trabado adelante al escribir
+  const [openingAmount, setOpeningAmount] = useState<string>('');
+  const [countedCash, setCountedCash] = useState<string>('');
   const [closeNotes, setCloseNotes] = useState('');
 
   const [movType, setMovType] = useState<CashMovementType>('expense');
-  const [movAmount, setMovAmount] = useState<number>(0);
+  const [movAmount, setMovAmount] = useState<string>('');
   const [movReason, setMovReason] = useState('');
+  const [submittingOpen, setSubmittingOpen] = useState(false);
+  const [submittingClose, setSubmittingClose] = useState(false);
+  const [selectedClosedSession, setSelectedClosedSession] = useState<CashSession | null>(null);
 
   // Separación clara entre efectivo y pagos electrónicos en la sesión actual
   const sessionPaymentBreakdown = useMemo(() => {
@@ -40,6 +46,7 @@ export const CashPage: React.FC = () => {
       mercadopago: 0,
       debito: 0,
       credito: 0,
+      cuenta_corriente: 0,
     };
     if (!currentSession) return totals;
 
@@ -74,33 +81,39 @@ export const CashPage: React.FC = () => {
 
   const handleOpenCash = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingOpen) return;
     if (!permissions.canManageCash) {
       notify('No tenés permisos para abrir caja.', 'error');
       return;
     }
+    const parsed = Math.max(0, Number(openingAmount.replace(',', '.')) || 0);
+    setSubmittingOpen(true);
     try {
-      await openCashSession(openingAmount, currentUser?.full_name || 'Usuario');
-      setOpeningAmount(0);
+      await openCashSession(parsed, currentUser?.full_name || 'Usuario');
+      setOpeningAmount('');
       await refreshData();
       if (navigator.onLine) triggerSync();
       notify('Caja abierta correctamente.', 'success');
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Error al abrir caja.', 'error');
+    } finally {
+      setSubmittingOpen(false);
     }
   };
 
   const handleAddMovement = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!currentSession) return;
+    const parsed = Number(movAmount.replace(',', '.')) || 0;
     try {
       await addCashMovement({
         sessionId: currentSession.id,
         type: movType,
-        amount: movAmount,
+        amount: parsed,
         reason: movReason,
         userName: currentUser?.full_name || 'Usuario',
       });
-      setMovAmount(0);
+      setMovAmount('');
       setMovReason('');
       await refreshData();
       if (navigator.onLine) triggerSync();
@@ -112,31 +125,38 @@ export const CashPage: React.FC = () => {
 
   const handleCloseCash = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!currentSession) return;
+    if (!currentSession || submittingClose) return;
+    const parsedCounted = Math.max(0, Number(countedCash.replace(',', '.')) || 0);
+    setSubmittingClose(true);
     try {
-      await closeCashSession({
+      const closed = await closeCashSession({
         sessionId: currentSession.id,
-        countedCash,
+        countedCash: parsedCounted,
         expectedCash: cashAvailableNow,
         userName: currentUser?.full_name || 'Usuario',
         notes: closeNotes,
       });
-      setCountedCash(0);
+      setCountedCash('');
       setCloseNotes('');
+      setSelectedClosedSession(closed);
       await refreshData();
       if (navigator.onLine) triggerSync();
       notify('Cierre de caja registrado.', 'success');
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Error al cerrar caja.', 'error');
+    } finally {
+      setSubmittingClose(false);
     }
   };
+
+  const numericCounted = Number(countedCash.replace(',', '.')) || 0;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       {!currentSession ? (
         <form className="card" onSubmit={handleOpenCash} style={{ maxWidth: 480, display: 'flex', flexDirection: 'column', gap: 12 }}>
           <h3 style={{ margin: 0, display: 'flex', alignItems: 'center', gap: 8 }}>
-            <LockOpen size={20} color="#059669" /> Apertura de Caja
+            <LockOpen size={20} color="var(--accent)" /> Apertura de Caja
           </h3>
           <p style={{ margin: 0, fontSize: '0.9rem', color: 'var(--text-muted)' }}>
             Ingresá el monto inicial en efectivo (cambio en caja) para comenzar el turno.
@@ -145,16 +165,17 @@ export const CashPage: React.FC = () => {
             <label className="label">Monto inicial en efectivo ($ ARS)</label>
             <input
               type="number"
+              inputMode="decimal"
               step="0.01"
               min={0}
               className="input"
+              placeholder="Ej: 10000"
               value={openingAmount}
-              onChange={(e) => setOpeningAmount(Math.max(0, Number(e.target.value) || 0))}
-              required
+              onChange={(e) => setOpeningAmount(e.target.value)}
             />
           </div>
-          <button type="submit" className="btn btn-accent btn-lg">
-            Abrir Caja
+          <button type="submit" className="btn btn-accent btn-lg" disabled={submittingOpen}>
+            {submittingOpen ? 'Abriendo...' : 'Abrir Caja'}
           </button>
         </form>
       ) : (
@@ -218,11 +239,13 @@ export const CashPage: React.FC = () => {
                 <label className="label">Monto ($ ARS)</label>
                 <input
                   type="number"
+                  inputMode="decimal"
                   step="0.01"
                   min={0.01}
                   className="input"
-                  value={movAmount || ''}
-                  onChange={(e) => setMovAmount(Number(e.target.value) || 0)}
+                  placeholder="Ej: 2500"
+                  value={movAmount}
+                  onChange={(e) => setMovAmount(e.target.value)}
                   required
                 />
               </div>
@@ -245,7 +268,7 @@ export const CashPage: React.FC = () => {
             {/* Cierre de caja */}
             <form className="card" onSubmit={handleCloseCash} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
               <h3 style={{ margin: 0, display: 'flex', alignItems: 'center', gap: 8 }}>
-                <Lock size={19} color="#dc2626" /> Cierre de Caja
+                <Lock size={19} color="var(--danger)" /> Cierre de Caja
               </h3>
               <div style={{ padding: 10, borderRadius: 8, background: 'var(--surface-alt)', fontSize: '0.9rem' }}>
                 <div>Efectivo esperado en sistema: <strong>{formatARS(cashAvailableNow)}</strong></div>
@@ -255,15 +278,17 @@ export const CashPage: React.FC = () => {
                 <label className="label">Efectivo contado físicamente ($ ARS)</label>
                 <input
                   type="number"
+                  inputMode="decimal"
                   step="0.01"
                   min={0}
                   className="input"
+                  placeholder="Contá los billetes e ingresá el total"
                   value={countedCash}
-                  onChange={(e) => setCountedCash(Number(e.target.value) || 0)}
+                  onChange={(e) => setCountedCash(e.target.value)}
                   required
                 />
-                <div style={{ fontSize: '0.84rem', marginTop: 4, fontWeight: 700, color: countedCash - cashAvailableNow === 0 ? 'var(--accent)' : 'var(--danger)' }}>
-                  Diferencia: {formatARS(countedCash - cashAvailableNow)}
+                <div style={{ fontSize: '0.84rem', marginTop: 4, fontWeight: 700, color: numericCounted - cashAvailableNow === 0 ? 'var(--accent)' : 'var(--danger)' }}>
+                  Diferencia: {formatARS(numericCounted - cashAvailableNow)}
                 </div>
               </div>
               <div>
@@ -275,8 +300,8 @@ export const CashPage: React.FC = () => {
                   onChange={(e) => setCloseNotes(e.target.value)}
                 />
               </div>
-              <button type="submit" className="btn btn-danger btn-lg">
-                Cerrar Caja y Guardar Arqueo
+              <button type="submit" className="btn btn-danger btn-lg" disabled={submittingClose}>
+                {submittingClose ? 'Cerrando caja...' : 'Cerrar Caja y Guardar Arqueo'}
               </button>
             </form>
           </div>
@@ -328,12 +353,13 @@ export const CashPage: React.FC = () => {
                 <th className="text-right">Esperado</th>
                 <th className="text-right">Contado</th>
                 <th className="text-right">Diferencia</th>
+                <th className="text-right">Arqueo</th>
               </tr>
             </thead>
             <tbody>
               {closedSessions.length === 0 ? (
                 <tr>
-                  <td colSpan={6} style={{ textAlign: 'center', color: 'var(--text-muted)', padding: 20 }}>
+                  <td colSpan={7} style={{ textAlign: 'center', color: 'var(--text-muted)', padding: 20 }}>
                     Todavía no hay cierres de caja registrados.
                   </td>
                 </tr>
@@ -350,6 +376,17 @@ export const CashPage: React.FC = () => {
                         {formatARS(s.difference || 0)}
                       </span>
                     </td>
+                    <td className="text-right">
+                      <button
+                        type="button"
+                        className="btn btn-outline"
+                        style={{ minHeight: 32, padding: '4px 10px' }}
+                        onClick={() => setSelectedClosedSession(s)}
+                        title="Ver / Imprimir cierre de caja"
+                      >
+                        <Printer size={14} /> Imprimir
+                      </button>
+                    </td>
                   </tr>
                 ))
               )}
@@ -357,6 +394,14 @@ export const CashPage: React.FC = () => {
           </table>
         </div>
       </div>
+
+      {selectedClosedSession && (
+        <CashCloseModal
+          session={selectedClosedSession}
+          settings={settings}
+          onClose={() => setSelectedClosedSession(null)}
+        />
+      )}
     </div>
   );
 };

@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Search,
   Camera,
@@ -8,6 +8,8 @@ import {
   CheckCircle2,
   CreditCard,
   Banknote,
+  Star,
+  Users,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import {
@@ -19,7 +21,9 @@ import {
   SalePayment,
 } from '../types';
 import { completeSale } from '../db/repository';
-import { formatARS } from '../utils/format';
+import { formatARS, generateUUID } from '../utils/format';
+import { normalizeSearchText, searchProducts } from '../utils/search';
+import { computeSaleTotals, previewPayments } from '../utils/posCalculations';
 import { BarcodeScannerModal } from '../components/BarcodeScannerModal';
 import { TicketModal } from '../components/TicketModal';
 
@@ -29,11 +33,13 @@ const PAYMENT_OPTIONS: PaymentMethod[] = [
   'transferencia',
   'debito',
   'credito',
+  'cuenta_corriente',
 ];
 
 export const PosPage: React.FC = () => {
   const {
     products,
+    customers,
     openCashSession,
     currentUser,
     permissions,
@@ -45,6 +51,8 @@ export const PosPage: React.FC = () => {
   } = useApp();
 
   const [query, setQuery] = useState('');
+  const [selectedCategory, setSelectedCategory] = useState('Todas');
+  const [favoritesOnly, setFavoritesOnly] = useState(false);
   const [cart, setCart] = useState<SaleItem[]>([]);
   const [globalDiscount, setGlobalDiscount] = useState<number>(0);
   const [payments, setPayments] = useState<SalePayment[]>([{ method: 'efectivo', amount: 0 }]);
@@ -52,6 +60,16 @@ export const PosPage: React.FC = () => {
   const [showScanner, setShowScanner] = useState(false);
   const [lastSale, setLastSale] = useState<Sale | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [selectedCustomerId, setSelectedCustomerId] = useState<string>('');
+
+  const activeCustomers = useMemo(
+    () => customers.filter((c) => c.active).sort((a, b) => a.name.localeCompare(b.name)),
+    [customers]
+  );
+  const selectedCustomer = useMemo(
+    () => activeCustomers.find((c) => c.id === selectedCustomerId) || null,
+    [activeCustomers, selectedCustomerId]
+  );
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -60,51 +78,50 @@ export const PosPage: React.FC = () => {
     [products]
   );
 
-  const filteredProducts = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return activeProducts.slice(0, 40);
-    return activeProducts
-      .filter(
-        (p) =>
-          p.name.toLowerCase().includes(q) ||
-          p.barcode.toLowerCase().includes(q) ||
-          p.internal_code.toLowerCase().includes(q)
-      )
-      .slice(0, 40);
-  }, [activeProducts, query]);
+  const categories = useMemo(() => {
+    const set = new Set<string>();
+    for (const p of activeProducts) {
+      if (p.category?.trim()) set.add(p.category.trim());
+    }
+    return ['Todas', ...Array.from(set).sort((a, b) => a.localeCompare(b))];
+  }, [activeProducts]);
 
-  const subtotal = useMemo(
-    () => cart.reduce((acc, it) => acc + it.unit_price * it.quantity, 0),
-    [cart]
+  const filteredProducts = useMemo(
+    () =>
+      searchProducts(activeProducts, query, {
+        category: selectedCategory,
+        favoritesOnly,
+        limit: 40,
+      }),
+    [activeProducts, query, selectedCategory, favoritesOnly]
   );
-  const itemDiscounts = useMemo(
-    () => cart.reduce((acc, it) => acc + (it.discount || 0), 0),
-    [cart]
+
+  const { subtotal, itemDiscounts, total } = useMemo(
+    () => computeSaleTotals(cart, globalDiscount),
+    [cart, globalDiscount]
   );
-  const total = Math.max(0, Number((subtotal - itemDiscounts - globalDiscount).toFixed(2)));
-  const totalPaid = useMemo(
-    () => payments.reduce((acc, p) => acc + (Number(p.amount) || 0), 0),
-    [payments]
+  const { electronicPaid, changeGiven, remaining, hasElectronicOverpay } = useMemo(
+    () => previewPayments(total, payments),
+    [total, payments]
   );
-  const changeGiven = Math.max(0, Number((totalPaid - total).toFixed(2)));
-  const remaining = Math.max(0, Number((total - totalPaid).toFixed(2)));
 
   const addToCart = (product: Product) => {
     setCart((prev) => {
       const idx = prev.findIndex((i) => i.product_id === product.id);
       if (idx >= 0) {
         const copy = [...prev];
-        const nextQty = copy[idx].quantity + 1;
+        const nextQty = Number((copy[idx].quantity + 1).toFixed(3));
         copy[idx] = {
           ...copy[idx],
           quantity: nextQty,
-          subtotal: Number((nextQty * copy[idx].unit_price - copy[idx].discount).toFixed(2)),
+          subtotal: Math.max(0, Number((nextQty * copy[idx].unit_price - copy[idx].discount).toFixed(2))),
         };
         return copy;
       }
       return [
         ...prev,
         {
+          id: generateUUID(),
           product_id: product.id,
           product_name: product.name,
           barcode: product.barcode,
@@ -122,9 +139,9 @@ export const PosPage: React.FC = () => {
   const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Enter' && query.trim()) {
       e.preventDefault();
-      const q = query.trim().toLowerCase();
+      const q = normalizeSearchText(query);
       const exactMatch = activeProducts.find(
-        (p) => p.barcode.toLowerCase() === q || p.internal_code.toLowerCase() === q
+        (p) => normalizeSearchText(p.barcode) === q || normalizeSearchText(p.internal_code) === q
       );
       if (exactMatch) {
         addToCart(exactMatch);
@@ -153,21 +170,27 @@ export const PosPage: React.FC = () => {
     }
   };
 
-  const updateQty = (productId: string, delta: number) => {
+  const setExactQty = (productId: string, nextQty: number) => {
     setCart((prev) =>
       prev
         .map((it) => {
           if (it.product_id !== productId) return it;
-          const nextQty = Number((it.quantity + delta).toFixed(3));
-          if (nextQty <= 0) return null;
+          const safeQty = Number(nextQty.toFixed(3));
+          if (safeQty <= 0) return null;
           return {
             ...it,
-            quantity: nextQty,
-            subtotal: Number((nextQty * it.unit_price - it.discount).toFixed(2)),
+            quantity: safeQty,
+            subtotal: Math.max(0, Number((safeQty * it.unit_price - it.discount).toFixed(2))),
           };
         })
         .filter(Boolean) as SaleItem[]
     );
+  };
+
+  const updateQty = (productId: string, delta: number) => {
+    const found = cart.find((it) => it.product_id === productId);
+    if (!found) return;
+    setExactQty(productId, found.quantity + delta);
   };
 
   const updateItemDiscount = (productId: string, discount: number) => {
@@ -199,6 +222,7 @@ export const PosPage: React.FC = () => {
   };
 
   const handleConfirmSale = async () => {
+    if (submitting) return;
     if (!permissions.canSell) {
       notify('Tu rol no tiene permiso para registrar ventas.', 'error');
       return;
@@ -210,8 +234,18 @@ export const PosPage: React.FC = () => {
 
     const validPayments = payments.filter((p) => p.amount > 0);
     if (validPayments.length === 0 && total > 0) {
-      // Si el usuario dejó monto 0 en un único medio de pago electrónico, asumimos pago exacto si no es efectivo o pedimos monto
       notify('Ingresá el monto abonado para confirmar la venta.', 'error');
+      return;
+    }
+
+    const usesCredit = validPayments.some((p) => p.method === 'cuenta_corriente');
+    if (usesCredit && !selectedCustomerId) {
+      notify('Seleccioná un cliente activo para cobrar con Cuenta Corriente.', 'error');
+      return;
+    }
+
+    if (electronicPaid > total + 0.01) {
+      notify('El monto en pagos electrónicos (MP, Transferencia o Tarjeta) no puede superar el total.', 'error');
       return;
     }
 
@@ -222,6 +256,7 @@ export const PosPage: React.FC = () => {
         payments: validPayments.length > 0 ? validPayments : [{ method: 'efectivo', amount: 0 }],
         discountTotal: globalDiscount,
         cashSessionId: openCashSession?.id || null,
+        customerId: selectedCustomerId || null,
         userName: currentUser?.full_name || 'Usuario',
         allowNegativeOverride: permissions.canAuthorizeNegativeStock && allowNegativeOverride,
       });
@@ -230,6 +265,7 @@ export const PosPage: React.FC = () => {
       setGlobalDiscount(0);
       setPayments([{ method: 'efectivo', amount: 0 }]);
       setAllowNegativeOverride(false);
+      setSelectedCustomerId('');
       setLastSale(sale);
       await refreshData();
       if (navigator.onLine) {
@@ -244,25 +280,39 @@ export const PosPage: React.FC = () => {
     }
   };
 
+  const confirmRef = useRef(handleConfirmSale);
+  confirmRef.current = handleConfirmSale;
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'F2') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+      } else if (e.key === 'F9') {
+        e.preventDefault();
+        if (cart.length > 0 && !submitting) {
+          confirmRef.current();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [cart.length, submitting]);
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
       {!openCashSession && (
         <div
-          className="card"
+          className="alert alert-warning"
           style={{
-            background: '#fef3c7',
-            borderColor: '#f59e0b',
-            display: 'flex',
             justifyContent: 'space-between',
-            alignItems: 'center',
-            gap: 12,
             flexWrap: 'wrap',
           }}
         >
-          <span style={{ fontWeight: 600, color: '#92400e' }}>
+          <span>
             La caja está cerrada. Podés abrirla ahora para vincular los cobros en efectivo.
           </span>
-          <button className="btn btn-primary" onClick={() => setPage('cash')}>
+          <button type="button" className="btn btn-primary" onClick={() => setPage('cash')}>
             Ir a Abrir Caja
           </button>
         </div>
@@ -275,7 +325,7 @@ export const PosPage: React.FC = () => {
             <div style={{ position: 'relative', flex: 1 }}>
               <Search
                 size={18}
-                style={{ position: 'absolute', left: 12, top: 13, color: '#64748b' }}
+                style={{ position: 'absolute', left: 12, top: 13, color: 'var(--text-muted)' }}
               />
               <input
                 ref={searchInputRef}
@@ -298,6 +348,29 @@ export const PosPage: React.FC = () => {
             </button>
           </div>
 
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+            <button
+              type="button"
+              className={`btn ${favoritesOnly ? 'btn-accent' : 'btn-outline'}`}
+              style={{ minHeight: 44, padding: '6px 14px', fontSize: '0.84rem' }}
+              onClick={() => setFavoritesOnly((v) => !v)}
+            >
+              <Star size={14} fill={favoritesOnly ? 'currentColor' : 'none'} />
+              Favoritos
+            </button>
+            {categories.map((cat) => (
+              <button
+                key={cat}
+                type="button"
+                className={`btn ${selectedCategory === cat ? 'btn-cyan' : 'btn-outline'}`}
+                style={{ minHeight: 44, padding: '6px 14px', fontSize: '0.84rem' }}
+                onClick={() => setSelectedCategory(cat)}
+              >
+                {cat}
+              </button>
+            ))}
+          </div>
+
           {activeProducts.length === 0 ? (
             <div style={{ padding: 24, textAlign: 'center', color: 'var(--text-muted)' }}>
               No hay productos cargados todavía. Cargalos desde la sección <strong>Productos</strong> o importá un CSV.
@@ -311,8 +384,9 @@ export const PosPage: React.FC = () => {
                   onClick={() => addToCart(p)}
                 >
                   <div>
-                    <div style={{ fontWeight: 700, fontSize: '0.92rem', lineHeight: 1.25 }}>
-                      {p.name}
+                    <div style={{ fontWeight: 700, fontSize: '0.92rem', lineHeight: 1.25, display: 'flex', alignItems: 'center', gap: 4 }}>
+                      {p.is_favorite && <Star size={13} color="var(--warning)" fill="var(--warning)" style={{ flexShrink: 0 }} />}
+                      <span>{p.name}</span>
                     </div>
                     <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: 3 }}>
                       {p.category} • Stock: {p.stock}
@@ -361,20 +435,26 @@ export const PosPage: React.FC = () => {
                   </div>
 
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
                       <button
                         className="btn btn-outline"
-                        style={{ minHeight: 34, padding: '4px 10px' }}
+                        style={{ minHeight: 44, minWidth: 44, padding: '4px 10px' }}
                         onClick={() => updateQty(item.product_id, -1)}
                       >
                         <Minus size={14} />
                       </button>
-                      <span style={{ fontWeight: 700, minWidth: 26, textAlign: 'center' }}>
-                        {item.quantity}
-                      </span>
+                      <input
+                        type="number"
+                        step="0.001"
+                        min={0.001}
+                        className="input"
+                        style={{ width: 68, minHeight: 44, padding: '4px 6px', textAlign: 'center', fontWeight: 700 }}
+                        value={item.quantity}
+                        onChange={(e) => setExactQty(item.product_id, Number(e.target.value) || 0)}
+                      />
                       <button
                         className="btn btn-outline"
-                        style={{ minHeight: 34, padding: '4px 10px' }}
+                        style={{ minHeight: 44, minWidth: 44, padding: '4px 10px' }}
                         onClick={() => updateQty(item.product_id, 1)}
                       >
                         <Plus size={14} />
@@ -414,10 +494,37 @@ export const PosPage: React.FC = () => {
               />
             </div>
 
-            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '1.35rem', fontWeight: 800, marginTop: 4 }}>
+            <div className="pos-total-box" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '1.4rem', fontWeight: 900, marginTop: 6 }}>
               <span>TOTAL A COBRAR</span>
-              <span style={{ color: 'var(--accent)' }}>{formatARS(total)}</span>
+              <span style={{ color: 'var(--accent)', fontSize: '1.55rem' }}>{formatARS(total)}</span>
             </div>
+          </div>
+
+          {/* Cliente / Cuenta Corriente */}
+          <div style={{ borderTop: '1px solid var(--border)', paddingTop: 10, display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <strong style={{ fontSize: '0.85rem', display: 'flex', alignItems: 'center', gap: 6 }}>
+                <Users size={15} /> Cliente (opcional / fiado)
+              </strong>
+              {selectedCustomer && (
+                <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                  Saldo: <strong>{formatARS(selectedCustomer.balance)}</strong> / Límite:{' '}
+                  <strong>{formatARS(selectedCustomer.credit_limit)}</strong>
+                </span>
+              )}
+            </div>
+            <select
+              className="select"
+              value={selectedCustomerId}
+              onChange={(e) => setSelectedCustomerId(e.target.value)}
+            >
+              <option value="">Consumidor Final (sin cuenta corriente)</option>
+              {activeCustomers.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name} (Saldo: {formatARS(c.balance)})
+                </option>
+              ))}
+            </select>
           </div>
 
           {/* Medios de pago combinables */}
@@ -430,7 +537,7 @@ export const PosPage: React.FC = () => {
                 <button
                   type="button"
                   className="btn btn-outline"
-                  style={{ minHeight: 32, padding: '4px 10px', fontSize: '0.78rem' }}
+                  style={{ minHeight: 44, padding: '6px 12px', fontSize: '0.82rem' }}
                   onClick={setExactPayment}
                 >
                   Monto exacto
@@ -438,7 +545,7 @@ export const PosPage: React.FC = () => {
                 <button
                   type="button"
                   className="btn btn-outline"
-                  style={{ minHeight: 32, padding: '4px 10px', fontSize: '0.78rem' }}
+                  style={{ minHeight: 44, padding: '6px 12px', fontSize: '0.82rem' }}
                   onClick={addPaymentLine}
                 >
                   + Combinar pago
@@ -488,6 +595,12 @@ export const PosPage: React.FC = () => {
                 )}
               </div>
             ))}
+
+            {hasElectronicOverpay && (
+              <div style={{ fontSize: '0.8rem', color: 'var(--danger)', fontWeight: 600 }}>
+                Los medios electrónicos (MP, Transferencia o Tarjetas) no pueden superar el total de la venta.
+              </div>
+            )}
 
             <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.92rem', marginTop: 4 }}>
               <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>

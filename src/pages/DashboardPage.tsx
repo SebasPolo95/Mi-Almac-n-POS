@@ -6,12 +6,14 @@ import {
   Boxes,
   AlertTriangle,
   TrendingUp,
+  BarChart3,
+  Users,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { formatARS, formatDateTimeAR, isSameLocalDay } from '../utils/format';
 
 export const DashboardPage: React.FC = () => {
-  const { sales, products, cashAvailableNow, openCashSession, setPage } = useApp();
+  const { sales, products, cashAvailableNow, openCashSession, setPage, permissions, settings } = useApp();
 
   const todaySales = useMemo(
     () => sales.filter((s) => s.status === 'completed' && isSameLocalDay(s.created_at)),
@@ -52,20 +54,45 @@ export const DashboardPage: React.FC = () => {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
-      {/* Accesos directos */}
-      <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-        <button className="btn btn-accent btn-lg" onClick={() => setPage('pos')}>
-          <ShoppingCart size={20} /> Nueva Venta
-        </button>
-        <button className="btn btn-primary" onClick={() => setPage('products')}>
-          <PackagePlus size={18} /> Productos
-        </button>
-        <button className="btn btn-outline" onClick={() => setPage('inventory')}>
-          <Boxes size={18} /> Mover Stock
-        </button>
-        <button className="btn btn-outline" onClick={() => setPage('cash')}>
-          <Wallet size={18} /> {openCashSession ? 'Ver / Cerrar Caja' : 'Abrir Caja'}
-        </button>
+      {/* Encabezado y accesos directos filtrados por permisos */}
+      <div className="card" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 14 }}>
+        <div>
+          <div style={{ fontSize: '0.8rem', fontWeight: 700, color: 'var(--cyan)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+            NEXORA POS — {settings?.store_name || 'Comercio'}
+          </div>
+          <h3 style={{ margin: '2px 0 0', fontSize: '1.15rem' }}>Resumen operativo del día</h3>
+        </div>
+
+        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+          {permissions.canSell && (
+            <button type="button" className="btn btn-accent btn-lg" onClick={() => setPage('pos')}>
+              <ShoppingCart size={20} /> Nueva Venta
+            </button>
+          )}
+          <button type="button" className="btn btn-primary" onClick={() => setPage('products')}>
+            <PackagePlus size={18} /> Productos
+          </button>
+          {permissions.canAdjustStock && (
+            <button type="button" className="btn btn-outline" onClick={() => setPage('inventory')}>
+              <Boxes size={18} /> Mover Stock
+            </button>
+          )}
+          {(permissions.canManageCash || permissions.canViewReports) && (
+            <button type="button" className="btn btn-outline" onClick={() => setPage('cash')}>
+              <Wallet size={18} /> {openCashSession ? 'Ver / Cerrar Caja' : 'Abrir Caja'}
+            </button>
+          )}
+          {(permissions.canManageCustomers || permissions.canCollectCustomerDebt) && (
+            <button type="button" className="btn btn-outline" onClick={() => setPage('customers')}>
+              <Users size={18} /> Clientes
+            </button>
+          )}
+          {permissions.canViewReports && (
+            <button type="button" className="btn btn-outline" onClick={() => setPage('reports')}>
+              <BarChart3 size={18} /> Reportes
+            </button>
+          )}
+        </div>
       </div>
 
       {/* KPIs principales */}
@@ -82,25 +109,27 @@ export const DashboardPage: React.FC = () => {
 
         <div className="card">
           <div className="kpi-label">Cantidad de ventas</div>
-          <div className="kpi-value">{todaySales.length}</div>
+          <div className="kpi-value" style={{ color: 'var(--cyan)' }}>{todaySales.length}</div>
           <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginTop: 4 }}>
             Ticket promedio: {todaySales.length > 0 ? formatARS(todayRevenue / todaySales.length) : formatARS(0)}
           </div>
         </div>
 
-        <div className="card">
-          <div className="kpi-label">Ganancia bruta estimada</div>
-          <div className="kpi-value" style={{ color: 'var(--info)' }}>
-            {formatARS(todayGrossProfit)}
+        {permissions.canViewCosts && (
+          <div className="card">
+            <div className="kpi-label">Ganancia bruta estimada</div>
+            <div className="kpi-value" style={{ color: 'var(--info)' }}>
+              {formatARS(todayGrossProfit)}
+            </div>
+            <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginTop: 4 }}>
+              Ventas menos costo de mercadería
+            </div>
           </div>
-          <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginTop: 4 }}>
-            Ventas menos costo de mercadería
-          </div>
-        </div>
+        )}
 
         <div className="card">
           <div className="kpi-label">Efectivo disponible en caja</div>
-          <div className="kpi-value">
+          <div className="kpi-value" style={{ color: openCashSession ? 'var(--text)' : 'var(--warning)' }}>
             {openCashSession ? formatARS(cashAvailableNow) : 'Caja cerrada'}
           </div>
           <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginTop: 4 }}>
@@ -113,7 +142,7 @@ export const DashboardPage: React.FC = () => {
       <div className="grid-2">
         <div className="card">
           <h3 style={{ marginTop: 0, display: 'flex', alignItems: 'center', gap: 8 }}>
-            <TrendingUp size={19} /> Ventas de los últimos 7 días
+            <TrendingUp size={19} style={{ color: 'var(--cyan)' }} /> Ventas de los últimos 7 días
           </h3>
           <div style={{ display: 'flex', alignItems: 'flex-end', gap: 10, height: 190, paddingTop: 20 }}>
             {last7Days.map((day, idx) => {
@@ -139,8 +168,12 @@ export const DashboardPage: React.FC = () => {
                       width: '100%',
                       maxWidth: 42,
                       height: `${Math.max(4, heightPct)}%`,
-                      background: idx === 6 ? 'var(--accent)' : '#334155',
-                      borderRadius: '6px 6px 2px 2px',
+                      background:
+                        idx === 6
+                          ? 'linear-gradient(180deg, var(--accent) 0%, var(--cyan) 100%)'
+                          : 'var(--cyan)',
+                      opacity: idx === 6 ? 1 : 0.65,
+                      borderRadius: '8px 8px 3px 3px',
                       transition: 'height 0.3s ease',
                     }}
                   />
@@ -155,7 +188,7 @@ export const DashboardPage: React.FC = () => {
 
         <div className="card">
           <h3 style={{ marginTop: 0, display: 'flex', alignItems: 'center', gap: 8 }}>
-            <AlertTriangle size={19} color="#d97706" /> Productos con stock bajo ({lowStockProducts.length})
+            <AlertTriangle size={19} style={{ color: 'var(--warning)' }} /> Productos con stock bajo ({lowStockProducts.length})
           </h3>
           {lowStockProducts.length === 0 ? (
             <p style={{ color: 'var(--text-muted)', margin: 0 }}>
