@@ -96,6 +96,7 @@ services:
     environment:
       NODE_ENV: ${NODE_ENV:-production}
       TZ: ${TZ:-America/Argentina/Cordoba}
+      DATABASE_URL: postgres://${POSTGRES_USER:-pos_admin}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD es obligatorio en .env}@postgres:5432/${POSTGRES_DB:-mi_almacen_pos}
       DIRECT_DATABASE_URL: postgres://${POSTGRES_USER:-pos_admin}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD es obligatorio en .env}@postgres:5432/${POSTGRES_DB:-mi_almacen_pos}
       MINIO_ENDPOINT: http://minio:9000
       MINIO_PUBLIC_URL: ${MINIO_PUBLIC_URL:-http://127.0.0.1:9000}
