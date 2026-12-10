@@ -1,8 +1,8 @@
 import React from 'react';
-import { RefreshCw, Wifi, WifiOff, AlertTriangle, CheckCircle2, Clock, Server, Download } from 'lucide-react';
+import { RefreshCw, Wifi, WifiOff, AlertTriangle, CheckCircle2, Clock, Server, Download, Copy } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { idbDelete, idbPut } from '../db/indexedDb';
-import { formatDateTimeAR } from '../utils/format';
+import { formatDateTimeAR, getDeviceId } from '../utils/format';
 import { getBackendToken, isSelfHostedBackendConfigured } from '../services/posBackendClient';
 import { isSupabaseConfigured } from '../services/supabaseClient';
 
@@ -23,6 +23,9 @@ export const SyncStatusPage: React.FC = () => {
   const failedItems = syncQueue.filter((q) => (q.status as string) === 'failed' || (q.status as string) === 'error');
   const conflictItems = syncQueue.filter((q) => q.status === 'conflict');
 
+  const deviceId = getDeviceId();
+  const terminalDisabled = syncMeta.terminal_activa === 'false';
+
   const serverLabel = isSelfHostedBackendConfigured
     ? getBackendToken()
       ? 'Backend propio conectado'
@@ -30,6 +33,29 @@ export const SyncStatusPage: React.FC = () => {
     : isSupabaseConfigured
     ? 'Supabase configurado'
     : 'Modo solo local (sin servidor remoto)';
+
+  const handleCopyDiagnostic = async () => {
+    const diagnostic = {
+      generated_at: new Date().toISOString(),
+      device_id: deviceId,
+      online: isOnline,
+      realtime_connected: realtimeConnected,
+      backend_mode: isSelfHostedBackendConfigured ? 'self_hosted' : isSupabaseConfigured ? 'supabase' : 'local_only',
+      terminal_activa: syncMeta.terminal_activa || 'unknown',
+      queue_pending: pendingItems.length,
+      queue_failed: failedItems.length,
+      queue_conflicts: conflictItems.length,
+      last_sync_at: syncMeta.last_sync_at || null,
+      last_catalog_sync_at: syncMeta.last_catalog_sync_at || null,
+      last_sync_error: syncMeta.last_sync_error || null,
+    };
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(diagnostic, null, 2));
+      notify('Diagnóstico técnico copiado al portapapeles (sin credenciales).', 'success');
+    } catch {
+      notify('No se pudo copiar al portapapeles en este navegador.', 'error');
+    }
+  };
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
@@ -39,10 +65,13 @@ export const SyncStatusPage: React.FC = () => {
             <Server size={20} /> Estado de Sincronización Offline-First
           </h3>
           <div style={{ fontSize: '0.85rem', color: 'var(--text-muted)', marginTop: 4 }}>
-            {serverLabel}
+            {serverLabel} • Terminal: <code>{deviceId}</code>
           </div>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <button className="btn btn-outline" onClick={handleCopyDiagnostic}>
+            <Copy size={16} /> Copiar diagnóstico
+          </button>
           <button
             className="btn btn-outline"
             disabled={!isOnline || isSyncing}
@@ -59,6 +88,15 @@ export const SyncStatusPage: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {terminalDisabled && (
+        <div className="alert alert-warning" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <AlertTriangle size={18} />
+          <div>
+            <strong>Terminal deshabilitada en servidor:</strong> un administrador marcó esta caja como inactiva. Las operaciones ya guardadas en cola se sincronizan normalmente sin pérdida de datos.
+          </div>
+        </div>
+      )}
 
       <div className="grid-kpis">
         <div className="card">

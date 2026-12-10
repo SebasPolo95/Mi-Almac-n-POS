@@ -1,4 +1,4 @@
-const CACHE_NAME = 'nexora-pos-v4';
+const CACHE_NAME = 'nexora-pos-v5';
 
 const ESSENTIAL_SHELL = [
   './',
@@ -80,7 +80,14 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(request.url);
 
-  if (url.hostname.includes('supabase.co') || url.pathname.startsWith('/rest/') || url.pathname.startsWith('/auth/')) {
+  if (
+    url.hostname.includes('supabase.co') ||
+    url.pathname.startsWith('/rest/') ||
+    url.pathname.startsWith('/auth/') ||
+    url.pathname.startsWith('/api/') ||
+    url.pathname.startsWith('/realtime') ||
+    url.pathname === '/health'
+  ) {
     return;
   }
 

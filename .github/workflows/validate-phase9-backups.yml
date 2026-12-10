@@ -41,6 +41,7 @@ jobs:
           node --check public/sw.js
           node --test tests/phase9_backups.test.mjs
           node --test tests/phase9_block2_admin.test.mjs
+          node --test tests/phase9_block3_ops.test.mjs
           for t in tests/phase2.test.mjs tests/phase3.test.mjs tests/phase4.test.mjs tests/phase5.test.mjs tests/phase6.test.mjs; do
             node --test "$t"
           done
