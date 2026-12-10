@@ -15,7 +15,7 @@ import { CustomersPage } from './pages/CustomersPage';
 import { SettingsPage } from './pages/SettingsPage';
 
 const MainRouter: React.FC = () => {
-  const { page, loading } = useApp();
+  const { page, loading, permissions } = useApp();
 
   if (loading) {
     return (
@@ -52,7 +52,18 @@ const MainRouter: React.FC = () => {
       {page === 'sales' && <SalesHistoryPage />}
       {page === 'reports' && <ReportsPage />}
       {page === 'sync' && <SyncStatusPage />}
-      {page === 'studio' && <StudioAdminPage />}
+      {page === 'studio' && (
+        permissions.canManageSettings || permissions.canManageBackups ? (
+          <StudioAdminPage />
+        ) : (
+          <div className="card">
+            <h3 style={{ marginTop: 0 }}>Acceso restringido</h3>
+            <p style={{ marginBottom: 0, color: 'var(--text-muted)' }}>
+              Solo Administradores o Auditores autorizados pueden acceder al panel de Studio Servidor.
+            </p>
+          </div>
+        )
+      )}
       {page === 'settings' && <SettingsPage />}
     </Layout>
   );

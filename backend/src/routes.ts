@@ -21,6 +21,15 @@ import {
   runVerifiedBackup,
   sanitizeErrorMessage,
 } from './backupService.js';
+import {
+  ADMIN_VALID_ROLES,
+  canModifyUserTarget,
+  normalizeStoreConfigPayload,
+  sanitizeCajaPatch,
+  sanitizeUserRow,
+  validatePasswordStrength,
+  validatePinFormat,
+} from './adminService.js';
 
 export const router = Router();
 
@@ -174,8 +183,16 @@ router.post('/auth/setup', authRateLimit, async (req, res) => {
     return;
   }
 
+  let pinHash: string | null = null;
+  if (pin !== undefined && pin !== null && String(pin).trim() !== '') {
+    const pinCheck = validatePinFormat(pin);
+    if (!pinCheck.valid) {
+      res.status(400).json({ error: pinCheck.error });
+      return;
+    }
+    pinHash = await hashSecretAsync(pinCheck.clean);
+  }
   const passHash = await hashSecretAsync(String(password));
-  const pinHash = pin ? await hashSecretAsync(String(pin)) : null;
 
   const { rows } = await pool.query(
     `INSERT INTO perfiles_usuario (sucursal_id, nombre_completo, email, password_hash, pin_hash, rol)
@@ -297,6 +314,131 @@ router.post('/auth/logout', requireAuth, async (req, res) => {
     await revokeToken(user.jti);
   }
   res.json({ status: 'logged_out' });
+});
+
+router.post('/auth/change-pin', requireAuth, async (req, res) => {
+  const authUser = (req as Request & { user: AuthUser }).user;
+  const { current_pin, current_password, new_pin } = req.body || {};
+  const pinCheck = validatePinFormat(new_pin);
+  if (!pinCheck.valid) {
+    res.status(400).json({ error: pinCheck.error });
+    return;
+  }
+
+  const { rows } = await pool.query('SELECT * FROM perfiles_usuario WHERE id = $1 AND activo = true', [authUser.id]);
+  const dbUser = rows[0];
+  if (!dbUser) {
+    res.status(404).json({ error: 'Usuario no encontrado o inactivo.' });
+    return;
+  }
+
+  if (dbUser.pin_hash) {
+    const validCurrentPin = current_pin
+      ? await verifySecretAsync(String(current_pin).trim(), dbUser.pin_hash)
+      : false;
+    const validCurrentPassword = current_password
+      ? await verifySecretAsync(String(current_password), dbUser.password_hash)
+      : false;
+    if (!validCurrentPin && !validCurrentPassword) {
+      res.status(401).json({ error: 'Debés confirmar tu PIN actual o tu contraseña.' });
+      return;
+    }
+  } else if (current_password) {
+    const validCurrentPassword = await verifySecretAsync(String(current_password), dbUser.password_hash);
+    if (!validCurrentPassword) {
+      res.status(401).json({ error: 'Contraseña actual incorrecta.' });
+      return;
+    }
+  }
+
+  const nextPinHash = await hashSecretAsync(pinCheck.clean);
+  await pool.query(
+    `UPDATE perfiles_usuario
+     SET pin_hash = $1,
+         pin_actualizado_en = now(),
+         failed_pin_attempts = 0,
+         pin_locked_until = NULL,
+         actualizado_en = now()
+     WHERE id = $2`,
+    [nextPinHash, dbUser.id]
+  );
+
+  await pool
+    .query(
+      `INSERT INTO auditoria (client_tx_id, accion, entidad, entidad_id, detalle, usuario_nombre)
+       VALUES ($1, 'PIN_ACTUALIZADO_PROPIO', 'perfiles_usuario', $2, $3::jsonb, $4)
+       ON CONFLICT (client_tx_id) DO NOTHING`,
+      [
+        `pin_self_${dbUser.id}_${Date.now()}`,
+        dbUser.id,
+        JSON.stringify({ email: dbUser.email }),
+        authUser.email || authUser.nombre_completo,
+      ]
+    )
+    .catch(() => {});
+
+  res.json({ status: 'ok', has_pin: true });
+});
+
+router.post('/auth/change-password', requireAuth, async (req, res) => {
+  const authUser = (req as Request & { user: AuthUser }).user;
+  const { current_password, new_password } = req.body || {};
+  if (!current_password) {
+    res.status(400).json({ error: 'La contraseña actual es obligatoria.' });
+    return;
+  }
+  const passCheck = validatePasswordStrength(new_password);
+  if (!passCheck.valid) {
+    res.status(400).json({ error: passCheck.error });
+    return;
+  }
+
+  const { rows } = await pool.query('SELECT * FROM perfiles_usuario WHERE id = $1 AND activo = true', [authUser.id]);
+  const dbUser = rows[0];
+  if (!dbUser || !(await verifySecretAsync(String(current_password), dbUser.password_hash))) {
+    res.status(401).json({ error: 'La contraseña actual es incorrecta.' });
+    return;
+  }
+
+  const nextPassHash = await hashSecretAsync(String(new_password));
+  const { rows: updatedRows } = await pool.query(
+    `UPDATE perfiles_usuario
+     SET password_hash = $1,
+         token_version = token_version + 1,
+         actualizado_en = now()
+     WHERE id = $2
+     RETURNING id, nombre_completo, email, rol, token_version`,
+    [nextPassHash, dbUser.id]
+  );
+
+  if (authUser.jti) {
+    await revokeToken(authUser.jti).catch(() => {});
+  }
+
+  const updated = updatedRows[0];
+  const nextToken = signToken({
+    id: updated.id,
+    nombre_completo: updated.nombre_completo,
+    email: updated.email,
+    rol: updated.rol,
+    token_version: updated.token_version,
+  });
+
+  await pool
+    .query(
+      `INSERT INTO auditoria (client_tx_id, accion, entidad, entidad_id, detalle, usuario_nombre)
+       VALUES ($1, 'PASSWORD_ACTUALIZADO_PROPIO', 'perfiles_usuario', $2, $3::jsonb, $4)
+       ON CONFLICT (client_tx_id) DO NOTHING`,
+      [
+        `pwd_self_${dbUser.id}_${Date.now()}`,
+        dbUser.id,
+        JSON.stringify({ email: dbUser.email }),
+        authUser.email || authUser.nombre_completo,
+      ]
+    )
+    .catch(() => {});
+
+  res.json({ status: 'ok', token: nextToken });
 });
 
 // 3. PRODUCTOS (Oculta precio_costo automáticamente si el rol no tiene canReadCostPrice)
@@ -962,6 +1104,19 @@ router.post('/caja/sesiones', requireAuth, requireRoles('admin', 'encargado', 'c
       s.resumen_cierre ? JSON.stringify(s.resumen_cierre) : null,
     ]
   );
+  if (s.device_id) {
+    const cleanDevice = String(s.device_id).trim();
+    if (cleanDevice) {
+      await pool
+        .query(
+          `INSERT INTO cajas (nombre, device_id, estado_conexion, ultima_sincronizacion)
+           VALUES ($1, $2, 'online', now())
+           ON CONFLICT (device_id) DO UPDATE SET estado_conexion = 'online', ultima_sincronizacion = now()`,
+          [`Caja ${cleanDevice}`, cleanDevice]
+        )
+        .catch(() => {});
+    }
+  }
   res.json({ status: 'synced' });
 });
 
@@ -1012,15 +1167,56 @@ router.post('/auditoria', requireAuth, async (req, res) => {
   res.json({ status: 'synced' });
 });
 
-router.post('/configuracion', requireAuth, requireRoles('admin'), async (req, res) => {
-  const st = req.body || {};
-  await pool.query(
-    `INSERT INTO configuracion_comercio (id, datos, actualizado_en)
-     VALUES ('default', $1::jsonb, now())
-     ON CONFLICT (id) DO UPDATE SET datos = EXCLUDED.datos, actualizado_en = now()`,
-    [JSON.stringify(st)]
+router.get('/configuracion', requireAuth, async (_req, res) => {
+  const { rows } = await pool.query(
+    `SELECT id, datos, version, actualizado_en FROM configuracion_comercio WHERE id = 'default'`
   );
-  res.json({ status: 'synced' });
+  if (rows.length === 0) {
+    res.json({ id: 'default', datos: null, version: 0, actualizado_en: null });
+    return;
+  }
+  res.json(rows[0]);
+});
+
+router.post('/configuracion', requireAuth, requireRoles('admin'), async (req, res) => {
+  const user = (req as Request & { user: AuthUser }).user;
+  const normalized = normalizeStoreConfigPayload(req.body || {});
+  const { rows } = await pool.query(
+    `INSERT INTO configuracion_comercio (id, datos, version, actualizado_en)
+     VALUES ('default', $1::jsonb, 1, now())
+     ON CONFLICT (id) DO UPDATE SET
+       datos = EXCLUDED.datos,
+       version = configuracion_comercio.version + 1,
+       actualizado_en = now()
+     RETURNING id, datos, version, actualizado_en`,
+    [JSON.stringify(normalized)]
+  );
+
+  await pool
+    .query(
+      `INSERT INTO auditoria (client_tx_id, accion, entidad, entidad_id, detalle, usuario_nombre)
+       VALUES ($1, 'CONFIGURACION_ACTUALIZADA', 'configuracion_comercio', 'default', $2::jsonb, $3)
+       ON CONFLICT (client_tx_id) DO NOTHING`,
+      [
+        `cfg_${Date.now()}_${user.id}`,
+        JSON.stringify({
+          store_name: normalized.store_name,
+          allow_negative_stock: normalized.allow_negative_stock,
+          ticket_width_mm: normalized.ticket_width_mm,
+        }),
+        user.email || user.nombre_completo || 'admin',
+      ]
+    )
+    .catch(() => {});
+
+  await pool
+    .query(
+      `SELECT pg_notify('pos_realtime', $1)`,
+      [JSON.stringify({ evento: 'configuracion_actualizada', actualizado_en: rows[0]?.actualizado_en })]
+    )
+    .catch(() => {});
+
+  res.json({ status: 'synced', configuracion: rows[0] });
 });
 
 // 6. STUDIO: SIMULADOR VISUAL DE PERMISOS (RLS)
@@ -1187,24 +1383,303 @@ router.get('/studio/backups/:filename/download', requireAuth, requireRoles('admi
   }
 });
 
-// 9. CREAR EMPLEADO CON PIN NUMÉRICO
+// 9. ADMINISTRACIÓN CENTRALIZADA DE USUARIOS, PINS Y TERMINALES/CAJAS
+router.get('/studio/users', requireAuth, requireRoles('admin'), async (_req, res) => {
+  const { rows } = await pool.query(
+    `SELECT id, sucursal_id, nombre_completo, email, (pin_hash IS NOT NULL) AS pin_hash, rol,
+            failed_pin_attempts, pin_locked_until, token_version, es_favorito, activo,
+            creado_en, pin_actualizado_en, actualizado_en
+     FROM perfiles_usuario
+     ORDER BY creado_en ASC`
+  );
+  res.json(rows.map((r) => sanitizeUserRow({ ...r, pin_hash: r.pin_hash ? 'set' : null })));
+});
+
 router.post('/studio/users', requireAuth, requireRoles('admin'), async (req, res) => {
+  const actor = (req as Request & { user: AuthUser }).user;
   const { nombre_completo, email, password, pin, rol } = req.body || {};
-  if (!nombre_completo || !email || !password || String(password).length < 8) {
+  const passCheck = validatePasswordStrength(password);
+  if (!nombre_completo || !String(nombre_completo).trim() || !email || !String(email).trim() || !passCheck.valid) {
     res.status(400).json({ error: 'Nombre, email y contraseña (mín. 8 caracteres) son obligatorios.' });
     return;
   }
-  const safeRole: PosRole = VALID_ROLES.includes(rol) ? rol : 'cajero';
+
+  let pinHash: string | null = null;
+  if (pin !== undefined && pin !== null && String(pin).trim() !== '') {
+    const pinCheck = validatePinFormat(pin);
+    if (!pinCheck.valid) {
+      res.status(400).json({ error: pinCheck.error });
+      return;
+    }
+    pinHash = await hashSecretAsync(pinCheck.clean);
+  }
+
+  const cleanEmail = String(email).trim().toLowerCase();
+  const existing = await pool.query('SELECT id FROM perfiles_usuario WHERE email = $1', [cleanEmail]);
+  if (existing.rows.length > 0) {
+    res.status(409).json({ error: 'Ya existe un usuario registrado con ese email.' });
+    return;
+  }
+
+  const safeRole: PosRole = ADMIN_VALID_ROLES.includes(rol) ? rol : 'cajero';
   const passHash = await hashSecretAsync(String(password));
-  const pinHash = pin ? await hashSecretAsync(String(pin)) : null;
 
   const { rows } = await pool.query(
-    `INSERT INTO perfiles_usuario (sucursal_id, nombre_completo, email, password_hash, pin_hash, rol)
-     VALUES ('00000000-0000-0000-0000-000000000001', $1, $2, $3, $4, $5)
-     RETURNING id, nombre_completo, email, rol`,
-    [String(nombre_completo).trim(), String(email).trim().toLowerCase(), passHash, pinHash, safeRole]
+    `INSERT INTO perfiles_usuario (sucursal_id, nombre_completo, email, password_hash, pin_hash, rol, pin_actualizado_en, actualizado_en)
+     VALUES ('00000000-0000-0000-0000-000000000001', $1, $2, $3, $4, $5, $6, now())
+     RETURNING id, sucursal_id, nombre_completo, email, (pin_hash IS NOT NULL) AS has_pin_flag, rol,
+               failed_pin_attempts, pin_locked_until, token_version, es_favorito, activo,
+               creado_en, pin_actualizado_en, actualizado_en`,
+    [String(nombre_completo).trim(), cleanEmail, passHash, pinHash, safeRole, pinHash ? new Date().toISOString() : null]
   );
-  res.json(rows[0]);
+
+  const created = sanitizeUserRow({ ...rows[0], pin_hash: rows[0].has_pin_flag ? 'set' : null });
+
+  await pool
+    .query(
+      `INSERT INTO auditoria (client_tx_id, accion, entidad, entidad_id, detalle, usuario_nombre)
+       VALUES ($1, 'USUARIO_CREADO', 'perfiles_usuario', $2, $3::jsonb, $4)
+       ON CONFLICT (client_tx_id) DO NOTHING`,
+      [
+        `usr_create_${created.id}_${Date.now()}`,
+        created.id,
+        JSON.stringify({ email: created.email, rol: created.rol, has_pin: created.has_pin }),
+        actor.email || actor.nombre_completo || 'admin',
+      ]
+    )
+    .catch(() => {});
+
+  res.status(201).json(created);
+});
+
+router.patch('/studio/users/:id', requireAuth, requireRoles('admin'), async (req, res) => {
+  const actor = (req as Request & { user: AuthUser }).user;
+  const targetId = String(req.params.id || '').trim();
+  const body = req.body || {};
+
+  const { rows: targetRows } = await pool.query('SELECT * FROM perfiles_usuario WHERE id = $1', [targetId]);
+  const target = targetRows[0];
+  if (!target) {
+    res.status(404).json({ error: 'Usuario no encontrado.' });
+    return;
+  }
+
+  const nextName =
+    body.nombre_completo !== undefined ? String(body.nombre_completo).trim() : target.nombre_completo;
+  if (!nextName) {
+    res.status(400).json({ error: 'El nombre completo no puede quedar vacío.' });
+    return;
+  }
+
+  const nextEmail = body.email !== undefined ? String(body.email).trim().toLowerCase() : target.email;
+  if (!nextEmail) {
+    res.status(400).json({ error: 'El email no puede quedar vacío.' });
+    return;
+  }
+
+  if (nextEmail !== target.email) {
+    const dup = await pool.query('SELECT id FROM perfiles_usuario WHERE email = $1 AND id <> $2', [nextEmail, targetId]);
+    if (dup.rows.length > 0) {
+      res.status(409).json({ error: 'Ese email ya está en uso por otro usuario.' });
+      return;
+    }
+  }
+
+  if (body.rol !== undefined && !ADMIN_VALID_ROLES.includes(body.rol)) {
+    res.status(400).json({ error: 'Rol inválido.' });
+    return;
+  }
+  const nextRole: PosRole = body.rol !== undefined ? body.rol : target.rol;
+
+  const nextActive: boolean = body.activo !== undefined ? Boolean(body.activo) : Boolean(target.activo);
+
+  const { rows: adminCountRows } = await pool.query(
+    `SELECT COUNT(*)::int AS total FROM perfiles_usuario WHERE rol = 'admin' AND activo = true`
+  );
+  const guard = canModifyUserTarget({
+    actorId: actor.id,
+    targetId,
+    targetCurrentRole: target.rol,
+    targetCurrentActive: Boolean(target.activo),
+    nextRole,
+    nextActive,
+    activeAdminCount: adminCountRows[0]?.total || 0,
+  });
+  if (!guard.allowed) {
+    res.status(400).json({ error: guard.error });
+    return;
+  }
+
+  let nextPassHash = target.password_hash;
+  let bumpTokenVersion = nextRole !== target.rol || (!nextActive && Boolean(target.activo));
+  if (body.password !== undefined && String(body.password).length > 0) {
+    const passCheck = validatePasswordStrength(body.password);
+    if (!passCheck.valid) {
+      res.status(400).json({ error: passCheck.error });
+      return;
+    }
+    nextPassHash = await hashSecretAsync(String(body.password));
+    bumpTokenVersion = true;
+  }
+
+  let nextPinHash = target.pin_hash;
+  let pinTouched = false;
+  if (body.clear_pin === true) {
+    nextPinHash = null;
+    pinTouched = true;
+  } else if (body.pin !== undefined && body.pin !== null && String(body.pin).trim() !== '') {
+    const pinCheck = validatePinFormat(body.pin);
+    if (!pinCheck.valid) {
+      res.status(400).json({ error: pinCheck.error });
+      return;
+    }
+    nextPinHash = await hashSecretAsync(pinCheck.clean);
+    pinTouched = true;
+  }
+
+  const unlockPin = Boolean(body.unlock_pin) || pinTouched;
+  const nextTokenVersion = bumpTokenVersion ? Number(target.token_version || 1) + 1 : Number(target.token_version || 1);
+
+  const { rows: updatedRows } = await pool.query(
+    `UPDATE perfiles_usuario
+     SET nombre_completo = $1,
+         email = $2,
+         rol = $3,
+         activo = $4,
+         password_hash = $5,
+         pin_hash = $6,
+         token_version = $7,
+         failed_pin_attempts = CASE WHEN $8 THEN 0 ELSE failed_pin_attempts END,
+         pin_locked_until = CASE WHEN $8 THEN NULL ELSE pin_locked_until END,
+         pin_actualizado_en = CASE WHEN $9 THEN now() ELSE pin_actualizado_en END,
+         actualizado_en = now()
+     WHERE id = $10
+     RETURNING id, sucursal_id, nombre_completo, email, (pin_hash IS NOT NULL) AS has_pin_flag, rol,
+               failed_pin_attempts, pin_locked_until, token_version, es_favorito, activo,
+               creado_en, pin_actualizado_en, actualizado_en`,
+    [
+      nextName,
+      nextEmail,
+      nextRole,
+      nextActive,
+      nextPassHash,
+      nextPinHash,
+      nextTokenVersion,
+      unlockPin,
+      pinTouched,
+      targetId,
+    ]
+  );
+
+  const updated = sanitizeUserRow({ ...updatedRows[0], pin_hash: updatedRows[0].has_pin_flag ? 'set' : null });
+
+  await pool
+    .query(
+      `INSERT INTO auditoria (client_tx_id, accion, entidad, entidad_id, detalle, usuario_nombre)
+       VALUES ($1, 'USUARIO_ACTUALIZADO', 'perfiles_usuario', $2, $3::jsonb, $4)
+       ON CONFLICT (client_tx_id) DO NOTHING`,
+      [
+        `usr_upd_${targetId}_${Date.now()}`,
+        targetId,
+        JSON.stringify({
+          email: updated.email,
+          rol: updated.rol,
+          activo: updated.activo,
+          pin_modificado: pinTouched,
+          desbloqueado: Boolean(body.unlock_pin),
+          token_invalidado: bumpTokenVersion,
+        }),
+        actor.email || actor.nombre_completo || 'admin',
+      ]
+    )
+    .catch(() => {});
+
+  res.json(updated);
+});
+
+router.get('/studio/cajas', requireAuth, requireRoles('admin', 'encargado', 'auditor'), async (_req, res) => {
+  const { rows } = await pool.query(
+    'SELECT * FROM cajas ORDER BY ultima_sincronizacion DESC NULLS LAST, creado_en ASC'
+  );
+  res.json(rows);
+});
+
+router.post('/cajas/heartbeat', requireAuth, async (req, res) => {
+  const body = req.body || {};
+  const deviceId = String(body.device_id || '').trim();
+  if (!deviceId) {
+    res.status(400).json({ error: 'device_id requerido.' });
+    return;
+  }
+  const cleanName = String(body.nombre || `Caja ${deviceId}`).trim().slice(0, 80);
+  const appVersion = String(body.app_version || '').trim().slice(0, 40);
+  const clientIp = String(req.ip || req.socket?.remoteAddress || '').slice(0, 64);
+
+  const { rows } = await pool.query(
+    `INSERT INTO cajas (nombre, device_id, estado_conexion, ultima_sincronizacion, app_version, ultima_ip)
+     VALUES ($1, $2, 'online', now(), $3, $4)
+     ON CONFLICT (device_id) DO UPDATE SET
+       estado_conexion = 'online',
+       ultima_sincronizacion = now(),
+       app_version = CASE WHEN EXCLUDED.app_version <> '' THEN EXCLUDED.app_version ELSE cajas.app_version END,
+       ultima_ip = CASE WHEN EXCLUDED.ultima_ip <> '' THEN EXCLUDED.ultima_ip ELSE cajas.ultima_ip END
+     RETURNING *`,
+    [cleanName, deviceId, appVersion, clientIp]
+  );
+
+  res.json({ caja: rows[0], activa: Boolean(rows[0]?.activa ?? true) });
+});
+
+router.patch('/studio/cajas/:id', requireAuth, requireRoles('admin'), async (req, res) => {
+  const actor = (req as Request & { user: AuthUser }).user;
+  const cajaId = String(req.params.id || '').trim();
+  const patch = sanitizeCajaPatch(req.body || {});
+  if (!patch.valid) {
+    res.status(400).json({ error: patch.error });
+    return;
+  }
+
+  const { rows: existing } = await pool.query('SELECT * FROM cajas WHERE id = $1', [cajaId]);
+  if (existing.length === 0) {
+    res.status(404).json({ error: 'Caja/terminal no encontrada.' });
+    return;
+  }
+
+  const current = existing[0];
+  const { rows: updated } = await pool.query(
+    `UPDATE cajas
+     SET nombre = $1,
+         activa = $2,
+         notas = $3
+     WHERE id = $4
+     RETURNING *`,
+    [
+      patch.nombre !== undefined ? patch.nombre : current.nombre,
+      patch.activa !== undefined ? patch.activa : current.activa,
+      patch.notas !== undefined ? patch.notas : current.notas,
+      cajaId,
+    ]
+  );
+
+  await pool
+    .query(
+      `INSERT INTO auditoria (client_tx_id, accion, entidad, entidad_id, detalle, usuario_nombre)
+       VALUES ($1, 'CAJA_ACTUALIZADA', 'cajas', $2, $3::jsonb, $4)
+       ON CONFLICT (client_tx_id) DO NOTHING`,
+      [
+        `caja_upd_${cajaId}_${Date.now()}`,
+        cajaId,
+        JSON.stringify({
+          device_id: updated[0].device_id,
+          nombre: updated[0].nombre,
+          activa: updated[0].activa,
+        }),
+        actor.email || actor.nombre_completo || 'admin',
+      ]
+    )
+    .catch(() => {});
+
+  res.json(updated[0]);
 });
 
 // 10. FASE 5: PROVEEDORES, COMPRAS, CLIENTES Y CUENTAS CORRIENTES

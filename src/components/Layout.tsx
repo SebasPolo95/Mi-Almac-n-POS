@@ -89,6 +89,7 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
     if (item.id === 'inventory') return permissions.canAdjustStock || permissions.canViewReports;
     if (item.id === 'cash') return permissions.canManageCash || permissions.canViewReports;
     if (item.id === 'pos') return permissions.canSell;
+    if (item.id === 'studio') return permissions.canManageSettings || permissions.canManageBackups;
     return true;
   });
 

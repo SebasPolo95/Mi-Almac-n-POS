@@ -19,7 +19,9 @@ import {
 import { isSupabaseConfigured, supabase } from '../services/supabaseClient';
 import {
   BackendHttpError,
+  backendGetStoreSettings,
   backendPullProducts,
+  backendSendCajaHeartbeat,
   backendSyncAuditLog,
   backendSyncCashMovement,
   backendSyncCashSession,
@@ -38,6 +40,7 @@ import {
   isSelfHostedBackendConfigured,
 } from '../services/posBackendClient';
 import { mergeRemoteProductWithLocal } from './syncMerge';
+import { getDeviceId } from '../utils/format';
 
 export interface SyncRunResult {
   processed: number;
@@ -545,6 +548,48 @@ export async function runSyncQueue(options?: { forceFullPull?: boolean }): Promi
   let pulledProducts = 0;
   try {
     pulledProducts = await pullCatalogIncremental(Boolean(options?.forceFullPull));
+    if (useSelfHosted) {
+      const remainingQueue = await idbGetAll<SyncQueueItem>('sync_queue');
+      const hasPendingSettings = remainingQueue.some((q) => q.entity_type === 'store_settings');
+      if (!hasPendingSettings) {
+        try {
+          const remoteCfg = await backendGetStoreSettings();
+          if (remoteCfg?.datos && remoteCfg.datos.store_name) {
+            const localCfg = await idbGet<StoreSettings>('settings', 'default');
+            const remoteUpdated = remoteCfg.actualizado_en || remoteCfg.datos.updated_at || '';
+            const localUpdated = localCfg?.updated_at || '';
+            if (!localCfg || (remoteUpdated && remoteUpdated > localUpdated)) {
+              await idbPut('settings', {
+                id: 'default',
+                store_name: String(remoteCfg.datos.store_name || localCfg?.store_name || 'MI ALMACÉN'),
+                address: String(remoteCfg.datos.address ?? localCfg?.address ?? ''),
+                phone: String(remoteCfg.datos.phone ?? localCfg?.phone ?? ''),
+                cuit_internal: String(remoteCfg.datos.cuit_internal ?? localCfg?.cuit_internal ?? ''),
+                ticket_footer: String(
+                  remoteCfg.datos.ticket_footer ??
+                    localCfg?.ticket_footer ??
+                    'Comprobante interno no válido como factura fiscal. ¡Gracias por su compra!'
+                ),
+                allow_negative_stock: Boolean(
+                  remoteCfg.datos.allow_negative_stock ?? localCfg?.allow_negative_stock ?? false
+                ),
+                ticket_width_mm: Number(remoteCfg.datos.ticket_width_mm) === 58 ? 58 : 80,
+                updated_at: remoteUpdated || new Date().toISOString(),
+              });
+            }
+          }
+        } catch {
+          // No interrumpir sincronización comercial si falla lectura de configuración
+        }
+      }
+
+      try {
+        const hb = await backendSendCajaHeartbeat({ device_id: getDeviceId() });
+        await setSyncMeta('terminal_activa', hb.activa ? 'true' : 'false');
+      } catch {
+        // Heartbeat no bloqueante
+      }
+    }
     await setSyncMeta('last_sync_at', new Date().toISOString());
     await setSyncMeta('last_sync_error', failed > 0 ? `${failed} operación(es) con error.` : '');
   } catch (err) {

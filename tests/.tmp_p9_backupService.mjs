@@ -67,7 +67,27 @@ export async function computeFileSha256(filePath) {
 }
 
 export function sanitizeErrorMessage(err, extraSecrets = []) {
-  const raw = err instanceof Error ? err.message : String(err || 'Error desconocido');
+  let raw = '';
+  if (err instanceof AggregateError && Array.isArray(err.errors) && err.errors.length > 0) {
+    raw = err.errors
+      .map((e) => {
+        if (e instanceof Error) {
+          const code = 'code' in e && typeof e.code === 'string' ? e.code : '';
+          return e.message || code || e.name;
+        }
+        return String(e || '');
+      })
+      .filter(Boolean)
+      .join('; ');
+  } else if (err instanceof Error) {
+    const code = 'code' in err && typeof err.code === 'string' ? err.code : '';
+    raw = err.message || code || err.name;
+  } else {
+    raw = String(err || '');
+  }
+  if (!raw.trim()) {
+    raw = 'Error desconocido';
+  }
   let clean = raw
     .replace(/postgres(?:ql)?:\/\/[^@\s]+@/gi, 'postgresql://***:***@')
     .replace(/(password|pwd|secret|token|key)=([^\s&;]+)/gi, '$1=***');

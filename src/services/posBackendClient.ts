@@ -547,3 +547,129 @@ export async function backendFetchAuditLogs(params?: {
   const rows = await apiFetch<Record<string, unknown>[]>(`/api/auditoria${query}`);
   return (rows || []).map(mapRemoteAuditLog);
 }
+
+export interface BackendUserRecord {
+  id: string;
+  sucursal_id: string | null;
+  nombre_completo: string;
+  email: string;
+  rol: 'admin' | 'encargado' | 'cajero' | 'repositor' | 'auditor';
+  has_pin: boolean;
+  failed_pin_attempts: number;
+  pin_locked_until: string | null;
+  token_version: number;
+  es_favorito: boolean;
+  activo: boolean;
+  creado_en: string | null;
+  pin_actualizado_en: string | null;
+  actualizado_en: string | null;
+}
+
+export interface BackendCajaRecord {
+  id: string;
+  sucursal_id: string | null;
+  nombre: string;
+  device_id: string;
+  estado_conexion: string;
+  ultima_sincronizacion: string | null;
+  creado_en: string;
+  activa: boolean;
+  app_version: string;
+  ultima_ip: string;
+  notas: string;
+}
+
+export async function backendGetStoreSettings(): Promise<{
+  id: string;
+  datos: Partial<StoreSettings> | null;
+  version: number;
+  actualizado_en: string | null;
+}> {
+  return apiFetch('/api/configuracion');
+}
+
+export async function backendListUsers(): Promise<BackendUserRecord[]> {
+  return apiFetch<BackendUserRecord[]>('/api/studio/users');
+}
+
+export async function backendCreateUser(payload: {
+  nombre_completo: string;
+  email: string;
+  password: string;
+  pin?: string;
+  rol: string;
+}): Promise<BackendUserRecord> {
+  return apiFetch<BackendUserRecord>('/api/studio/users', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function backendUpdateUser(
+  userId: string,
+  payload: {
+    nombre_completo?: string;
+    email?: string;
+    rol?: string;
+    activo?: boolean;
+    password?: string;
+    pin?: string;
+    clear_pin?: boolean;
+    unlock_pin?: boolean;
+  }
+): Promise<BackendUserRecord> {
+  return apiFetch<BackendUserRecord>(`/api/studio/users/${encodeURIComponent(userId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function backendChangeOwnPin(payload: {
+  current_pin?: string;
+  current_password?: string;
+  new_pin: string;
+}): Promise<{ status: string; has_pin: boolean }> {
+  return apiFetch('/api/auth/change-pin', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function backendChangeOwnPassword(payload: {
+  current_password: string;
+  new_password: string;
+}): Promise<{ status: string; token: string }> {
+  const data = await apiFetch<{ status: string; token: string }>('/api/auth/change-password', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  if (data.token) {
+    localStorage.setItem(TOKEN_KEY, data.token);
+  }
+  return data;
+}
+
+export async function backendListCajas(): Promise<BackendCajaRecord[]> {
+  return apiFetch<BackendCajaRecord[]>('/api/studio/cajas');
+}
+
+export async function backendUpdateCaja(
+  cajaId: string,
+  payload: { nombre?: string; activa?: boolean; notas?: string }
+): Promise<BackendCajaRecord> {
+  return apiFetch<BackendCajaRecord>(`/api/studio/cajas/${encodeURIComponent(cajaId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function backendSendCajaHeartbeat(payload: {
+  device_id: string;
+  nombre?: string;
+  app_version?: string;
+}): Promise<{ caja: BackendCajaRecord; activa: boolean }> {
+  return apiFetch('/api/cajas/heartbeat', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
