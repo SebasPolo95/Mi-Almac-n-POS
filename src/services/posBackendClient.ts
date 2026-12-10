@@ -1,0 +1,549 @@
+import { ConsolidatedReportsData, mapConsolidatedReportsPayload, mapRemoteAuditLog } from '../utils/reportMappers';
+import {
+  AuditLog,
+  CashMovement,
+  CashSession,
+  Customer,
+  CustomerAccountMovement,
+  InventoryMovement,
+  Product,
+  Purchase,
+  Sale,
+  SaleReturn,
+  StoreSettings,
+  Supplier,
+  SupplierAccountMovement,
+} from '../types';
+
+const BACKEND_URL = (import.meta.env.VITE_POS_BACKEND_URL as string | undefined)?.replace(/\/$/, '') || '';
+const TOKEN_KEY = 'mi_almacen_backend_jwt';
+
+export const isSelfHostedBackendConfigured = Boolean(BACKEND_URL);
+
+export function getBackendToken(): string | null {
+  return localStorage.getItem(TOKEN_KEY);
+}
+
+export function clearBackendToken(): void {
+  localStorage.removeItem(TOKEN_KEY);
+}
+
+export class BackendHttpError extends Error {
+  status: number;
+  data: unknown;
+  constructor(status: number, message: string, data?: unknown) {
+    super(message);
+    this.status = status;
+    this.data = data;
+  }
+}
+
+async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> {
+  if (!BACKEND_URL) throw new Error('Backend autoalojado no configurado en .env');
+  const token = getBackendToken();
+  const res = await fetch(`${BACKEND_URL}${path}`, {
+    ...options,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(options.headers || {}),
+    },
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new BackendHttpError(res.status, (data as { error?: string }).error || `Error ${res.status}`, data);
+  }
+  return data as T;
+}
+
+export async function backendSetupInitialAdmin(params: {
+  nombre_completo: string;
+  email: string;
+  password: string;
+  pin?: string;
+}) {
+  const data = await apiFetch<{
+    token: string;
+    user: { id: string; nombre_completo: string; email: string; rol: string };
+  }>('/api/auth/setup', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+  localStorage.setItem(TOKEN_KEY, data.token);
+  return data.user;
+}
+
+export async function backendLogin(email: string, password: string) {
+  const data = await apiFetch<{ token: string; user: { id: string; nombre_completo: string; email: string; rol: string } }>(
+    '/api/auth/login',
+    { method: 'POST', body: JSON.stringify({ email, password }) }
+  );
+  localStorage.setItem(TOKEN_KEY, data.token);
+  return data.user;
+}
+
+export async function backendPinLogin(pin: string, email?: string) {
+  const data = await apiFetch<{ token: string; user: { id: string; nombre_completo: string; email: string; rol: string } }>(
+    '/api/auth/pin',
+    { method: 'POST', body: JSON.stringify({ pin, ...(email ? { email } : {}) }) }
+  );
+  localStorage.setItem(TOKEN_KEY, data.token);
+  return data.user;
+}
+
+export async function backendLogout() {
+  try {
+    if (getBackendToken() && BACKEND_URL) {
+      await apiFetch('/api/auth/logout', { method: 'POST' });
+    }
+  } finally {
+    clearBackendToken();
+  }
+}
+
+export interface BackendProductRow {
+  id: string;
+  nombre: string;
+  codigo_barras: string | null;
+  codigo_interno: string | null;
+  categoria: string;
+  precio_costo: number | string | null;
+  precio_venta: number | string;
+  margen_porcentaje: number | string | null;
+  recargo_porcentaje?: number | string | null;
+  stock_actual: number | string;
+  stock_minimo: number | string;
+  proveedor: string | null;
+  es_favorito?: boolean;
+  activo: boolean;
+  version?: number;
+  creado_en: string;
+  actualizado_en: string;
+}
+
+export function mapBackendProductToLocal(row: BackendProductRow): Product {
+  return {
+    id: row.id,
+    name: row.nombre,
+    barcode: row.codigo_barras || '',
+    internal_code: row.codigo_interno || '',
+    category: row.categoria || 'General',
+    cost_price: row.precio_costo !== null ? Number(row.precio_costo) : 0,
+    sale_price: Number(row.precio_venta) || 0,
+    margin_percent: row.margen_porcentaje !== null ? Number(row.margen_porcentaje) : 0,
+    markup_percent: row.recargo_porcentaje !== undefined && row.recargo_porcentaje !== null ? Number(row.recargo_porcentaje) : 0,
+    stock: Number(row.stock_actual) || 0,
+    min_stock: Number(row.stock_minimo) || 5,
+    supplier: row.proveedor || '',
+    is_favorite: Boolean(row.es_favorito),
+    active: row.activo,
+    version: row.version || 1,
+    created_at: row.creado_en,
+    updated_at: row.actualizado_en,
+  };
+}
+
+export async function backendPullProducts(updatedSince?: string): Promise<{
+  server_time: string;
+  products: Product[];
+}> {
+  const qs = updatedSince ? `?updated_since=${encodeURIComponent(updatedSince)}` : '';
+  const data = await apiFetch<{ server_time: string; products: BackendProductRow[] }>(
+    `/api/productos/sync${qs}`
+  );
+  return {
+    server_time: data.server_time,
+    products: data.products.map(mapBackendProductToLocal),
+  };
+}
+
+export async function backendSyncSale(sale: Sale & { allow_negative_stock?: boolean }) {
+  return apiFetch<{
+    status: 'synced' | 'already_synced' | 'synced_with_stock_conflict' | 'synced_with_credit_conflict';
+    venta_id: string;
+    credit_conflict?: unknown;
+    conflicts?: unknown[];
+  }>('/api/rpc/sync_venta', {
+    method: 'POST',
+    body: JSON.stringify({
+      id: sale.id,
+      client_tx_id: sale.client_tx_id,
+      numero_comprobante: sale.receipt_number,
+      sesion_caja_id: sale.cash_session_id,
+      cliente_id: sale.customer_id ?? null,
+      device_id: sale.device_id,
+      usuario_nombre: sale.user_name,
+      subtotal: sale.subtotal,
+      descuento_total: sale.discount_total,
+      total: sale.total,
+      costo_total: sale.total_cost,
+      vuelto_entregado: sale.change_given,
+      estado: sale.status,
+      allow_negative_stock: Boolean(sale.allow_negative_stock),
+      creado_en_cliente: sale.created_at,
+      items: sale.items.map((it) => ({
+        id: it.id || null,
+        producto_id: it.product_id,
+        producto_nombre: it.product_name,
+        cantidad: it.quantity,
+        precio_unitario: it.unit_price,
+        costo_unitario: it.unit_cost,
+        descuento: it.discount,
+        subtotal: it.subtotal,
+      })),
+      pagos: sale.payments.map((p) => ({
+        metodo: p.method,
+        monto: p.amount,
+      })),
+    }),
+  });
+}
+
+export async function backendSyncSaleVoid(sale: Sale) {
+  return apiFetch<{ status: string }>('/api/rpc/sync_venta_anulacion', {
+    method: 'POST',
+    body: JSON.stringify({
+      client_tx_id: sale.client_tx_id,
+      estado: sale.status,
+      motivo_anulacion: sale.void_reason || '',
+    }),
+  });
+}
+
+export async function backendSyncPartialReturn(ret: SaleReturn) {
+  return apiFetch<{ status: string; devolucion_id?: string }>('/api/rpc/sync_devolucion_parcial', {
+    method: 'POST',
+    body: JSON.stringify({
+      id: ret.id,
+      client_tx_id: ret.client_tx_id,
+      venta_id: ret.sale_id,
+      device_id: ret.device_id,
+      usuario_nombre: ret.user_name,
+      motivo: ret.reason,
+      creado_en_cliente: ret.created_at,
+      items: ret.items.map((it) => ({
+        sale_item_id: it.sale_item_id,
+        producto_id: it.product_id,
+        cantidad: it.quantity,
+      })),
+    }),
+  });
+}
+
+export async function backendUpsertProduct(p: Product) {
+  return apiFetch<BackendProductRow>('/api/productos', {
+    method: 'POST',
+    body: JSON.stringify({
+      id: p.id,
+      nombre: p.name,
+      codigo_barras: p.barcode,
+      codigo_interno: p.internal_code,
+      categoria: p.category,
+      precio_costo: p.cost_price,
+      precio_venta: p.sale_price,
+      margen_porcentaje: p.margin_percent,
+      recargo_porcentaje: p.markup_percent ?? 0,
+      stock_actual: p.stock,
+      stock_minimo: p.min_stock,
+      proveedor: p.supplier,
+      es_favorito: Boolean(p.is_favorite),
+      activo: p.active,
+      expected_version: p.version,
+    }),
+  });
+}
+
+export async function backendSyncInventoryMovement(mov: InventoryMovement) {
+  return apiFetch<{ status: string }>('/api/inventario/movimientos', {
+    method: 'POST',
+    body: JSON.stringify({
+      id: mov.id,
+      client_tx_id: mov.client_tx_id,
+      producto_id: mov.product_id,
+      tipo: mov.type,
+      cantidad_delta: mov.quantity_delta,
+      stock_anterior: mov.previous_stock,
+      stock_nuevo: mov.new_stock,
+      costo_unitario: mov.unit_cost ?? null,
+      motivo: mov.reason,
+      usuario_nombre: mov.user_name,
+      autorizado_negativo: mov.authorized_negative,
+      creado_en: mov.created_at,
+    }),
+  });
+}
+
+export async function backendSyncCashSession(session: CashSession) {
+  return apiFetch<{ status: string }>('/api/caja/sesiones', {
+    method: 'POST',
+    body: JSON.stringify({
+      id: session.id,
+      client_tx_id: session.client_tx_id,
+      usuario_apertura: session.opened_by,
+      abierta_en: session.opened_at,
+      monto_inicial: session.opening_amount,
+      usuario_cierre: session.closed_by ?? null,
+      cerrada_en: session.closed_at ?? null,
+      efectivo_esperado: session.expected_cash ?? null,
+      efectivo_contado: session.counted_cash ?? null,
+      diferencia: session.difference ?? null,
+      device_id: session.device_id ?? null,
+      resumen_cierre: session.close_snapshot ?? null,
+      estado: session.status,
+      notas: session.notes ?? '',
+    }),
+  });
+}
+
+export async function backendSyncCashMovement(cm: CashMovement) {
+  return apiFetch<{ status: string }>('/api/caja/movimientos', {
+    method: 'POST',
+    body: JSON.stringify({
+      id: cm.id,
+      client_tx_id: cm.client_tx_id,
+      sesion_id: cm.session_id,
+      tipo: cm.type,
+      monto: cm.amount,
+      metodo_pago: cm.payment_method,
+      motivo: cm.reason,
+      usuario_nombre: cm.user_name,
+      creado_en: cm.created_at,
+    }),
+  });
+}
+
+export async function backendSyncAuditLog(log: AuditLog) {
+  return apiFetch<{ status: string }>('/api/auditoria', {
+    method: 'POST',
+    body: JSON.stringify({
+      id: log.id,
+      client_tx_id: log.client_tx_id,
+      accion: log.action,
+      entidad: log.entity_type,
+      entidad_id: log.entity_id,
+      detalle: log.details,
+      device_id: log.device_id || '',
+      usuario_nombre: log.user_name,
+      creado_en: log.created_at,
+    }),
+  });
+}
+
+export async function backendSyncStoreSettings(st: StoreSettings) {
+  return apiFetch<{ status: string }>('/api/configuracion', {
+    method: 'POST',
+    body: JSON.stringify(st),
+  });
+}
+
+export async function backendSimulateRls(role: string, action: string) {
+  return apiFetch<{ role: string; allowed: boolean; note: string; preview?: unknown[] }>(
+    '/api/studio/simulate-rls',
+    { method: 'POST', body: JSON.stringify({ role, action }) }
+  );
+}
+
+export async function backendGetHealth() {
+  return apiFetch<{
+    status: string;
+    active_connections: number;
+    cajas: { id: string; nombre: string; device_id: string; estado_conexion: string; ultima_sincronizacion: string }[];
+    low_stock_alerts: { id: string; nombre: string; stock_actual: number; stock_minimo: number }[];
+    timestamp: string;
+  }>('/api/studio/health');
+}
+
+export async function backendListBackups() {
+  return apiFetch<{ name: string; size_bytes: number; created_at: string }[]>('/api/studio/backups');
+}
+
+export async function backendGetBackupDownloadUrl(filename: string) {
+  return apiFetch<{ download_url: string; filename: string }>(
+    `/api/studio/backups/${encodeURIComponent(filename)}/download`
+  );
+}
+
+export function subscribePosRealtime(
+  onEvent: (data: unknown) => void,
+  onStatusChange?: (connected: boolean) => void
+): () => void {
+  if (!BACKEND_URL) return () => {};
+  const token = getBackendToken();
+  if (!token) return () => {};
+
+  let closed = false;
+  let ws: WebSocket | null = null;
+  let retryTimer: number | null = null;
+  let attempt = 0;
+
+  const connect = () => {
+    if (closed) return;
+    const currentToken = getBackendToken();
+    if (!currentToken) return;
+    const wsUrl = `${BACKEND_URL.replace(/^http/, 'ws')}/realtime?token=${encodeURIComponent(currentToken)}`;
+    ws = new WebSocket(wsUrl);
+
+    ws.onopen = () => {
+      attempt = 0;
+      onStatusChange?.(true);
+    };
+
+    ws.onmessage = (evt) => {
+      try {
+        onEvent(JSON.parse(evt.data));
+      } catch {
+        // Ignorar mensaje no JSON
+      }
+    };
+
+    ws.onclose = () => {
+      onStatusChange?.(false);
+      if (closed) return;
+      attempt = Math.min(attempt + 1, 6);
+      const delay = Math.min(30000, 1000 * Math.pow(2, attempt));
+      retryTimer = window.setTimeout(connect, delay);
+    };
+
+    ws.onerror = () => {
+      ws?.close();
+    };
+  };
+
+  connect();
+
+  return () => {
+    closed = true;
+    if (retryTimer !== null) window.clearTimeout(retryTimer);
+    ws?.close();
+  };
+}
+
+export async function backendUpsertSupplier(s: Supplier) {
+  return apiFetch('/api/proveedores', {
+    method: 'POST',
+    body: JSON.stringify({
+      id: s.id,
+      nombre: s.name,
+      cuit: s.cuit,
+      telefono: s.phone,
+      email: s.email,
+      direccion: s.address,
+      notas: s.notes,
+      activo: s.active,
+    }),
+  });
+}
+
+export async function backendSyncPurchase(p: Purchase) {
+  return apiFetch<{ status: string; compra_id?: string }>('/api/rpc/sync_compra', {
+    method: 'POST',
+    body: JSON.stringify({
+      id: p.id,
+      client_tx_id: p.client_tx_id,
+      proveedor_id: p.supplier_id,
+      proveedor_nombre: p.supplier_name,
+      numero_comprobante: p.invoice_number,
+      total: p.total,
+      monto_pagado_inicial: p.initial_payment,
+      metodo_pago_inicial: p.initial_payment_method,
+      sesion_caja_id: p.cash_session_id ?? null,
+      notas: p.notes,
+      device_id: p.device_id,
+      usuario_nombre: p.user_name,
+      creado_en_cliente: p.created_at,
+      items: p.items.map((it) => ({
+        id: it.id,
+        producto_id: it.product_id,
+        producto_nombre: it.product_name,
+        cantidad: it.quantity,
+        costo_unitario: it.unit_cost,
+      })),
+    }),
+  });
+}
+
+export async function backendSyncSupplierPayment(m: SupplierAccountMovement) {
+  return apiFetch<{ status: string }>('/api/rpc/sync_pago_proveedor', {
+    method: 'POST',
+    body: JSON.stringify({
+      id: m.id,
+      client_tx_id: m.client_tx_id,
+      proveedor_id: m.supplier_id,
+      monto: m.amount,
+      metodo_pago: m.payment_method,
+      compra_id: m.purchase_id ?? null,
+      sesion_caja_id: m.cash_session_id ?? null,
+      motivo: m.reason,
+      device_id: m.device_id,
+      usuario_nombre: m.user_name,
+      creado_en_cliente: m.created_at,
+    }),
+  });
+}
+
+export async function backendUpsertCustomer(c: Customer) {
+  return apiFetch('/api/clientes', {
+    method: 'POST',
+    body: JSON.stringify({
+      id: c.id,
+      nombre: c.name,
+      dni_cuit: c.dni_cuit,
+      telefono: c.phone,
+      email: c.email,
+      direccion: c.address,
+      limite_credito: c.credit_limit,
+      notas: c.notes,
+      activo: c.active,
+    }),
+  });
+}
+
+export async function backendSyncCustomerPayment(m: CustomerAccountMovement) {
+  return apiFetch<{ status: string }>('/api/rpc/sync_pago_cuenta_corriente', {
+    method: 'POST',
+    body: JSON.stringify({
+      id: m.id,
+      client_tx_id: m.client_tx_id,
+      cliente_id: m.customer_id,
+      monto: m.amount,
+      metodo_pago: m.payment_method,
+      sesion_caja_id: m.cash_session_id ?? null,
+      motivo: m.reason,
+      device_id: m.device_id,
+      usuario_nombre: m.user_name,
+      creado_en_cliente: m.created_at,
+    }),
+  });
+}
+
+export async function backendFetchConsolidatedReports(
+  fromDate?: string,
+  toDate?: string
+): Promise<ConsolidatedReportsData> {
+  const qs = new URLSearchParams();
+  if (fromDate) qs.set('desde', fromDate);
+  if (toDate) qs.set('hasta', toDate);
+  const query = qs.toString() ? `?${qs.toString()}` : '';
+  const raw = await apiFetch<Record<string, unknown>>(`/api/reportes/consolidado${query}`);
+  return mapConsolidatedReportsPayload(raw);
+}
+
+export async function backendFetchAuditLogs(params?: {
+  desde?: string;
+  hasta?: string;
+  usuario?: string;
+  device_id?: string;
+  entidad?: string;
+  accion?: string;
+}): Promise<AuditLog[]> {
+  const qs = new URLSearchParams();
+  if (params?.desde) qs.set('desde', params.desde);
+  if (params?.hasta) qs.set('hasta', params.hasta);
+  if (params?.usuario) qs.set('usuario', params.usuario);
+  if (params?.device_id) qs.set('device_id', params.device_id);
+  if (params?.entidad) qs.set('entidad', params.entidad);
+  if (params?.accion) qs.set('accion', params.accion);
+  const query = qs.toString() ? `?${qs.toString()}` : '';
+  const rows = await apiFetch<Record<string, unknown>[]>(`/api/auditoria${query}`);
+  return (rows || []).map(mapRemoteAuditLog);
+}
