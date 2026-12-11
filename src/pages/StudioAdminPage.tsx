@@ -148,8 +148,13 @@ export const StudioAdminPage: React.FC = () => {
 
   const handlePinLogin = async (e: React.FormEvent) => {
     e.preventDefault();
+    const cleanEmail = email.trim();
+    if (!cleanEmail) {
+      notify('Ingresá el email del operador para autenticar con PIN.', 'error');
+      return;
+    }
     try {
-      const user = await backendPinLogin(pin, email.trim() || undefined);
+      const user = await backendPinLogin(pin, cleanEmail);
       setPin('');
       setTokenActive(true);
       notify(`Cambio rápido de cajero: ${user.nombre_completo} (${user.rol})`, 'success');
@@ -444,7 +449,7 @@ export const StudioAdminPage: React.FC = () => {
             <button
               type="button"
               className="btn btn-accent"
-              disabled={!isSelfHostedBackendConfigured || !pin}
+              disabled={!isSelfHostedBackendConfigured || !pin || !email.trim()}
               onClick={handlePinLogin}
             >
               Entrar por PIN

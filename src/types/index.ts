@@ -239,7 +239,7 @@ export interface AuditLog {
   id: string;
   client_tx_id: string;
   action: string;
-  entity_type: 'product' | 'sale' | 'inventory' | 'cash' | 'settings' | 'auth' | 'supplier' | 'purchase' | 'customer';
+  entity_type: 'product' | 'sale' | 'inventory' | 'cash' | 'settings' | 'auth' | 'user' | 'supplier' | 'purchase' | 'customer';
   entity_id: string;
   details: Record<string, unknown>;
   device_id?: string;

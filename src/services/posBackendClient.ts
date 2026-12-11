@@ -82,10 +82,22 @@ export async function backendLogin(email: string, password: string) {
   return data.user;
 }
 
-export async function backendPinLogin(pin: string, email?: string) {
+export async function backendPinLogin(pin: string, email?: string, userId?: string) {
+  const cleanEmail = email?.trim();
+  const cleanUserId = userId?.trim();
+  if (!cleanEmail && !cleanUserId) {
+    throw new Error('Ingresá el email o identificador del operador para autenticar con PIN.');
+  }
   const data = await apiFetch<{ token: string; user: { id: string; nombre_completo: string; email: string; rol: string } }>(
     '/api/auth/pin',
-    { method: 'POST', body: JSON.stringify({ pin, ...(email ? { email } : {}) }) }
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        pin,
+        ...(cleanEmail ? { email: cleanEmail } : {}),
+        ...(cleanUserId ? { user_id: cleanUserId } : {}),
+      }),
+    }
   );
   localStorage.setItem(TOKEN_KEY, data.token);
   return data.user;

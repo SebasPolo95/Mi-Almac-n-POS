@@ -30,6 +30,7 @@ import {
   validatePasswordStrength,
   validatePinFormat,
 } from './adminService.js';
+import { authenticateUserByPin } from './pinAuthService.js';
 
 export const router = Router();
 
@@ -242,58 +243,27 @@ router.post('/auth/login', authRateLimit, async (req, res) => {
 });
 
 router.post('/auth/pin', authRateLimit, async (req, res) => {
-  const { pin, email } = req.body || {};
-  const cleanPin = String(pin || '').trim();
-  if (cleanPin.length < 4) {
-    res.status(400).json({ error: 'PIN inválido.' });
-    return;
-  }
+  const { pin, email, user_id } = req.body || {};
+  const result = await authenticateUserByPin(
+    {
+      query: (sql, params) => pool.query(sql, params),
+      verifySecret: verifySecretAsync,
+      lockWindowMs: LOCK_WINDOW_MS,
+      maxAttempts: MAX_AUTH_ATTEMPTS,
+    },
+    { pin, email, user_id }
+  );
 
-  const query = email
-    ? 'SELECT * FROM perfiles_usuario WHERE email = $1 AND activo = true AND pin_hash IS NOT NULL'
-    : 'SELECT * FROM perfiles_usuario WHERE activo = true AND pin_hash IS NOT NULL';
-  const params = email ? [String(email).trim().toLowerCase()] : [];
-  const { rows } = await pool.query(query, params);
-
-  let matched = null;
-  for (const u of rows) {
-    if (u.pin_locked_until && new Date(u.pin_locked_until).getTime() > Date.now()) {
-      continue;
+  if (!result.ok || !result.user) {
+    if (result.status === 401 || result.status === 423) {
+      recordAuthFailure(req);
     }
-    if (await verifySecretAsync(cleanPin, u.pin_hash)) {
-      matched = u;
-      break;
-    }
-  }
-
-  if (!matched) {
-    recordAuthFailure(req);
-    if (email && rows[0]) {
-      const nextAttempts = (rows[0].failed_pin_attempts || 0) + 1;
-      const lockUntil = nextAttempts >= 5 ? new Date(Date.now() + LOCK_WINDOW_MS).toISOString() : null;
-      await pool.query(
-        'UPDATE perfiles_usuario SET failed_pin_attempts = $1, pin_locked_until = $2 WHERE id = $3',
-        [nextAttempts, lockUntil, rows[0].id]
-      );
-    }
-    res.status(401).json({ error: 'PIN incorrecto o usuario bloqueado temporalmente' });
+    res.status(result.status).json({ error: result.error || 'Error de autenticación por PIN.' });
     return;
   }
 
   clearAuthFailures(req);
-  await pool.query(
-    'UPDATE perfiles_usuario SET failed_pin_attempts = 0, pin_locked_until = NULL WHERE id = $1',
-    [matched.id]
-  );
-
-  const authUser: AuthUser = {
-    id: matched.id,
-    nombre_completo: matched.nombre_completo,
-    email: matched.email,
-    rol: matched.rol,
-    token_version: matched.token_version,
-  };
-  res.json({ token: signToken(authUser), user: authUser });
+  res.json({ token: signToken(result.user), user: result.user });
 });
 
 router.post('/auth/refresh', requireAuth, async (req, res) => {

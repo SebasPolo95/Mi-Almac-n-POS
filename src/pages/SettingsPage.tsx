@@ -6,11 +6,12 @@ import { saveStoreSettings } from '../db/repository';
 import { idbDelete, idbGetAll } from '../db/indexedDb';
 import {
   createLocalEmployee,
+  setupInitialAdminPin,
   signInWithSupabase,
   signOutSupabase,
   switchLocalUser,
   updateLocalUser,
-  verifyLocalUserPin,
+  validateLocalPinFormat,
 } from '../services/authService';
 import { isSupabaseConfigured } from '../services/supabaseClient';
 import { pullCatalogFromSupabase } from '../sync/syncEngine';
@@ -42,7 +43,9 @@ export const SettingsPage: React.FC = () => {
   const [newUserPin, setNewUserPin] = useState('');
   const [newUserRole, setNewUserRole] = useState<UserRole>('cajero');
 
+  const [initialAdminPin, setInitialAdminPin] = useState('');
   const [editingUser, setEditingUser] = useState<SafeUserProfile | null>(null);
+  const [editingCurrentPin, setEditingCurrentPin] = useState('');
   const [editingNewPin, setEditingNewPin] = useState('');
   const [clearEditingPin, setClearEditingPin] = useState(false);
   const [pinPromptUser, setPinPromptUser] = useState<SafeUserProfile | null>(null);
@@ -86,32 +89,75 @@ export const SettingsPage: React.FC = () => {
     notify('Configuración del comercio guardada.', 'success');
   };
 
+  const handleSetupInitialAdminPin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentUser) return;
+    const pinCheck = validateLocalPinFormat(initialAdminPin);
+    if (!pinCheck.valid) {
+      notify(pinCheck.error || 'El PIN debe contener entre 4 y 6 dígitos numéricos.', 'error');
+      return;
+    }
+    try {
+      await setupInitialAdminPin(currentUser.id, pinCheck.clean, currentUser);
+      setInitialAdminPin('');
+      const { listSafeLocalUsers } = await import('../services/authService');
+      setUsers(await listSafeLocalUsers());
+      await refreshData();
+      notify('PIN inicial del Administrador configurado correctamente.', 'success');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'No se pudo configurar el PIN inicial.', 'error');
+    }
+  };
+
   const handleAddEmployee = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newUserName.trim()) return;
-    await createLocalEmployee(
-      newUserName,
-      newUserEmail || `${Date.now()}@mialmacen.local`,
-      newUserRole,
-      newUserPin
-    );
-    setNewUserName('');
-    setNewUserEmail('');
-    setNewUserPin('');
-    const { listSafeLocalUsers } = await import('../services/authService');
-    setUsers(await listSafeLocalUsers());
-    notify('Operador creado correctamente.', 'success');
+    if (newUserPin.trim().length > 0) {
+      const pinCheck = validateLocalPinFormat(newUserPin);
+      if (!pinCheck.valid) {
+        notify(pinCheck.error || 'El PIN debe contener entre 4 y 6 dígitos numéricos.', 'error');
+        return;
+      }
+    }
+    try {
+      await createLocalEmployee(
+        newUserName,
+        newUserEmail || `${Date.now()}@mialmacen.local`,
+        newUserRole,
+        newUserPin,
+        currentUser || undefined
+      );
+      setNewUserName('');
+      setNewUserEmail('');
+      setNewUserPin('');
+      const { listSafeLocalUsers } = await import('../services/authService');
+      setUsers(await listSafeLocalUsers());
+      await refreshData();
+      notify('Operador creado correctamente.', 'success');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'No se pudo crear el operador.', 'error');
+    }
   };
 
   const handleSaveUserEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingUser) return;
+    if (editingNewPin.trim().length > 0 && !clearEditingPin) {
+      const pinCheck = validateLocalPinFormat(editingNewPin);
+      if (!pinCheck.valid) {
+        notify(pinCheck.error || 'El PIN debe contener entre 4 y 6 dígitos numéricos.', 'error');
+        return;
+      }
+    }
     try {
       await updateLocalUser(editingUser, {
         newPin: editingNewPin,
         clearPin: clearEditingPin,
+        currentPin: editingCurrentPin,
+        actor: currentUser || undefined,
       });
       setEditingUser(null);
+      setEditingCurrentPin('');
       setEditingNewPin('');
       setClearEditingPin(false);
       const { listSafeLocalUsers } = await import('../services/authService');
@@ -123,28 +169,52 @@ export const SettingsPage: React.FC = () => {
     }
   };
 
+  const handleUnlockUser = async (target: SafeUserProfile) => {
+    try {
+      await updateLocalUser(target, {
+        unlockPin: true,
+        actor: currentUser || undefined,
+      });
+      const { listSafeLocalUsers } = await import('../services/authService');
+      setUsers(await listSafeLocalUsers());
+      await refreshData();
+      notify(`Cuenta de ${target.full_name} desbloqueada.`, 'success');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'No se pudo desbloquear el operador.', 'error');
+    }
+  };
+
   const handleRequestSwitchUser = async (target: SafeUserProfile) => {
     if (target.has_pin) {
       setPinPromptUser(target);
       setPinInput('');
       return;
     }
-    switchLocalUser(target.id);
-    await refreshData();
-    notify(`Atendiendo ahora: ${target.full_name}`, 'info');
+    if ((target.role === 'admin' || target.role === 'encargado') && currentUser?.role !== 'admin') {
+      notify('No podés ingresar a una cuenta administrativa sin PIN configurado.', 'error');
+      return;
+    }
+    try {
+      await switchLocalUser(target.id, { actor: currentUser || undefined });
+      await refreshData();
+      notify(`Atendiendo ahora: ${target.full_name}`, 'info');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'No se pudo cambiar de operador.', 'error');
+    }
   };
 
   const handleConfirmPinSwitch = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!pinPromptUser) return;
     try {
-      await verifyLocalUserPin(pinPromptUser.id, pinInput);
-      switchLocalUser(pinPromptUser.id);
+      await switchLocalUser(pinPromptUser.id, { pin: pinInput, actor: currentUser || undefined });
       setPinPromptUser(null);
       setPinInput('');
       await refreshData();
       notify(`Sesión iniciada: ${pinPromptUser.full_name}`, 'success');
     } catch (err) {
+      const { listSafeLocalUsers } = await import('../services/authService');
+      setUsers(await listSafeLocalUsers());
       notify(err instanceof Error ? err.message : 'PIN incorrecto.', 'error');
     }
   };
@@ -181,6 +251,35 @@ export const SettingsPage: React.FC = () => {
           Editá el nombre o PIN del Administrador y agregá los cajeros o repositores que atienden en el negocio para cambiar de turno rápidamente.
         </p>
 
+        {currentUser?.role === 'admin' && !currentUser.has_pin && (
+          <form
+            onSubmit={handleSetupInitialAdminPin}
+            className="alert alert-warning"
+            style={{ marginBottom: 12, display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', justifyContent: 'space-between' }}
+          >
+            <div style={{ fontSize: '0.86rem' }}>
+              <strong>Protección inicial recomendada:</strong> El Administrador Principal todavía no tiene PIN configurado. Definí un PIN de 4 a 6 dígitos para proteger el acceso administrativo.
+            </div>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              <input
+                className="input"
+                type="password"
+                inputMode="numeric"
+                pattern="\d{4,6}"
+                maxLength={6}
+                placeholder="PIN (4 a 6 dígitos)"
+                value={initialAdminPin}
+                onChange={(e) => setInitialAdminPin(e.target.value)}
+                required
+                style={{ width: 170 }}
+              />
+              <button type="submit" className="btn btn-primary" style={{ minHeight: 36 }}>
+                Configurar PIN inicial
+              </button>
+            </div>
+          </form>
+        )}
+
         <div className="grid-2">
           <div className="table-wrap">
             <table>
@@ -193,21 +292,45 @@ export const SettingsPage: React.FC = () => {
                 </tr>
               </thead>
               <tbody>
-                {users.map((u) => (
+                {users.map((u) => {
+                  const isLocked = Boolean(u.pin_locked_until && new Date(u.pin_locked_until).getTime() > Date.now());
+                  return (
                   <tr key={u.id}>
                     <td>
                       <strong>{u.full_name}</strong>
                       <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>{u.email}</div>
+                      {!u.active && <span className="badge badge-danger" style={{ marginTop: 4 }}>Inactivo</span>}
                     </td>
                     <td style={{ textTransform: 'capitalize' }}>{u.role}</td>
-                    <td>{u.has_pin ? '•••• (Protegido)' : 'Sin PIN'}</td>
+                    <td>
+                      {u.has_pin ? '•••• (Protegido)' : 'Sin PIN'}
+                      {isLocked && (
+                        <div style={{ fontSize: '0.75rem', color: 'var(--danger)', marginTop: 2 }}>
+                          Bloqueado temporalmente
+                        </div>
+                      )}
+                    </td>
                     <td className="text-right">
                       <div style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}>
+                        {isLocked && permissions.canManageSettings && (
+                          <button
+                            className="btn btn-outline"
+                            style={{ minHeight: 32, padding: '4px 8px', fontSize: '0.75rem' }}
+                            onClick={() => handleUnlockUser(u)}
+                          >
+                            Desbloquear
+                          </button>
+                        )}
                         {(permissions.canManageSettings || currentUser?.id === u.id) && (
                           <button
                             className="btn btn-outline"
                             style={{ minHeight: 32, padding: '4px 8px' }}
-                            onClick={() => { setEditingUser({ ...u }); setEditingNewPin(''); setClearEditingPin(false); }}
+                            onClick={() => {
+                              setEditingUser({ ...u });
+                              setEditingCurrentPin('');
+                              setEditingNewPin('');
+                              setClearEditingPin(false);
+                            }}
                             title="Editar datos personales"
                           >
                             <Edit2 size={14} />
@@ -215,7 +338,7 @@ export const SettingsPage: React.FC = () => {
                         )}
                         {currentUser?.id === u.id ? (
                           <span className="badge badge-success">Atendiendo</span>
-                        ) : (
+                        ) : u.active ? (
                           <button
                             className="btn btn-primary"
                             style={{ minHeight: 32, padding: '4px 10px', fontSize: '0.8rem' }}
@@ -223,11 +346,12 @@ export const SettingsPage: React.FC = () => {
                           >
                             Ingresar
                           </button>
-                        )}
+                        ) : null}
                       </div>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -466,6 +590,21 @@ export const SettingsPage: React.FC = () => {
                 onChange={(e) => setEditingUser({ ...editingUser, email: e.target.value })}
               />
             </div>
+            {editingUser.id === currentUser?.id && editingUser.has_pin && (editingNewPin.trim().length > 0 || clearEditingPin) && (
+              <div>
+                <label className="label">PIN actual (requerido para cambiar o quitar tu PIN)</label>
+                <input
+                  type="password"
+                  inputMode="numeric"
+                  maxLength={6}
+                  className="input"
+                  placeholder="Ingresá tu PIN actual"
+                  value={editingCurrentPin}
+                  onChange={(e) => setEditingCurrentPin(e.target.value)}
+                  required
+                />
+              </div>
+            )}
             <div>
               <label className="label">Nuevo PIN de acceso rápido (4 a 6 números)</label>
               <input
@@ -478,7 +617,7 @@ export const SettingsPage: React.FC = () => {
                 disabled={clearEditingPin}
                 onChange={(e) => setEditingNewPin(e.target.value)}
               />
-              {editingUser.has_pin && (
+              {editingUser.has_pin && editingUser.role !== 'admin' && editingUser.role !== 'encargado' && (
                 <label style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 6, fontSize: '0.8rem' }}>
                   <input
                     type="checkbox"
@@ -493,20 +632,30 @@ export const SettingsPage: React.FC = () => {
               )}
             </div>
             {permissions.canManageSettings && (
-              <div>
-                <label className="label">Rol</label>
-                <select
-                  className="select"
-                  value={editingUser.role}
-                  onChange={(e) => setEditingUser({ ...editingUser, role: e.target.value as UserRole })}
-                >
-                  <option value="admin">Administrador</option>
-                  <option value="encargado">Encargado</option>
-                  <option value="cajero">Cajero</option>
-                  <option value="repositor">Repositor</option>
-                  <option value="auditor">Auditor</option>
-                </select>
-              </div>
+              <>
+                <div>
+                  <label className="label">Rol</label>
+                  <select
+                    className="select"
+                    value={editingUser.role}
+                    onChange={(e) => setEditingUser({ ...editingUser, role: e.target.value as UserRole })}
+                  >
+                    <option value="admin">Administrador</option>
+                    <option value="encargado">Encargado</option>
+                    <option value="cajero">Cajero</option>
+                    <option value="repositor">Repositor</option>
+                    <option value="auditor">Auditor</option>
+                  </select>
+                </div>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.85rem' }}>
+                  <input
+                    type="checkbox"
+                    checked={editingUser.active}
+                    onChange={(e) => setEditingUser({ ...editingUser, active: e.target.checked })}
+                  />
+                  Operador activo
+                </label>
+              </>
             )}
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 6 }}>
               <button type="button" className="btn btn-outline" onClick={() => setEditingUser(null)}>
