@@ -449,20 +449,56 @@ test('C. Caja: sesiones y movimientos posteriores a la apertura se descargan inc
 });
 
 test('D. Cursores: solapamiento de 5 segundos y no duplicación en consultas repetidas', async () => {
-  const prodPull = await api('/api/productos/sync', { token: tokens.admin });
-  assert.equal(prodPull.status, 200);
-  const prodRow = prodPull.data.products.find((p) => p.id === state.productId);
-  assert.ok(prodRow);
+  // 1) Obtener cursor base previo al cambio
+  const basePull = await api('/api/productos/sync', { token: tokens.admin });
+  assert.equal(basePull.status, 200);
 
-  // Solicitar con cursor 3 segundos posterior al server_time actual -> gracias al solapamiento de 5s debe seguir trayéndolo
-  const future3s = new Date(Date.parse(prodPull.data.server_time) + 3000).toISOString();
+  // 2) Crear/actualizar un producto dentro de una ventana temporal controlada
+  const overlapProdId = crypto.randomUUID();
+  const createOverlapRes = await api('/api/productos', {
+    method: 'POST',
+    token: tokens.admin,
+    body: {
+      id: overlapProdId,
+      nombre: `Producto Solapamiento ${RUN_ID}`,
+      codigo_barras: `7799${Date.now().toString().slice(-7)}`,
+      codigo_interno: `OVL-${RUN_ID}`,
+      categoria: 'Almacén',
+      precio_costo: 500,
+      precio_venta: 800,
+      stock_actual: 10,
+      stock_minimo: 2,
+      activo: true,
+    },
+  });
+  assert.equal(createOverlapRes.status, 200);
+
+  // 3) Obtener cursor inmediatamente posterior al cambio (actualizado_en <= server_time)
+  const afterCreatePull = await api('/api/productos/sync', { token: tokens.admin });
+  assert.equal(afterCreatePull.status, 200);
+  const prodRow = afterCreatePull.data.products.find((p) => p.id === overlapProdId);
+  assert.ok(prodRow, 'Producto de solapamiento debe existir en /api/productos/sync');
+
+  // 4) Consultar con cursor adelantado 3s (sin solapamiento no lo traería; con -5s sí lo recupera)
+  const future3s = new Date(Date.parse(afterCreatePull.data.server_time) + 3000).toISOString();
   const overlapPull = await api(`/api/productos/sync?updated_since=${encodeURIComponent(future3s)}`, {
     token: tokens.admin,
   });
   assert.equal(overlapPull.status, 200);
   assert.ok(
-    overlapPull.data.products.some((p) => p.id === state.productId),
+    overlapPull.data.products.some((p) => p.id === overlapProdId),
     'Solapamiento de 5 segundos debe recuperar registros dentro de la ventana'
+  );
+
+  // 5) Control negativo: cursor adelantado 10s (fuera de la ventana de 5s) no debe devolverlo
+  const future10s = new Date(Date.parse(afterCreatePull.data.server_time) + 10000).toISOString();
+  const outsidePull = await api(`/api/productos/sync?updated_since=${encodeURIComponent(future10s)}`, {
+    token: tokens.admin,
+  });
+  assert.equal(outsidePull.status, 200);
+  assert.ok(
+    !outsidePull.data.products.some((p) => p.id === overlapProdId),
+    'Fuera de la ventana de 5 segundos no debe recuperar el registro'
   );
 
   // Consultas repetidas con el mismo cursor no duplican al hacer merge por id / client_tx_id
