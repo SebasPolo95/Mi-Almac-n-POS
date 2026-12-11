@@ -49,6 +49,7 @@ let saleInFlight = false;
 let cashOpenInFlight = false;
 const cashCloseInFlight = new Set<string>();
 const partialReturnInFlight = new Set<string>();
+const saleVoidInFlight = new Set<string>();
 let purchaseInFlight = false;
 const supplierPayInFlight = new Set<string>();
 const customerPayInFlight = new Set<string>();
@@ -456,62 +457,175 @@ export async function voidOrReturnSale(
   reason: string,
   userName: string
 ): Promise<Sale> {
-  const sale = await idbGet<Sale>('sales', saleId);
-  if (!sale) throw new Error('Venta no encontrada.');
-  if (sale.status !== 'completed') {
-    throw new Error('Esta operación ya fue anulada o devuelta.');
+  if (saleVoidInFlight.has(saleId)) {
+    throw new Error('La anulación de esta venta ya está en proceso.');
   }
-  if (!reason.trim()) {
+  const cleanReason = reason.trim();
+  if (!cleanReason) {
     throw new Error('Debe ingresar un motivo para registrar la anulación o devolución.');
   }
 
-  const now = new Date().toISOString();
-  const updatedSale: Sale = {
-    ...sale,
-    status: newStatus,
-    void_reason: reason.trim(),
-    synced: false,
-  };
-  await idbPut('sales', updatedSale);
-
-  for (const item of sale.items) {
-    const prod = await idbGet<Product>('products', item.product_id);
-    if (prod) {
-      const prevStock = prod.stock;
-      const newStock = Number((prevStock + item.quantity).toFixed(3));
-      const updatedProd: Product = { ...prod, stock: newStock, updated_at: now };
-      await idbPut('products', updatedProd);
-
-      const mov: InventoryMovement = {
-        id: generateUUID(),
-        client_tx_id: generateUUID(),
-        product_id: prod.id,
-        product_name: prod.name,
-        type: 'return',
-        quantity_delta: item.quantity,
-        previous_stock: prevStock,
-        new_stock: newStock,
-        reason: `${newStatus === 'voided' ? 'Anulación' : 'Devolución'} ${sale.receipt_number}: ${reason}`,
-        user_name: userName,
-        authorized_negative: false,
-        synced: false,
-        created_at: now,
-      };
-      await idbPut('inventory_movements', mov);
-      await enqueueSync('inventory_movement', mov, mov.client_tx_id);
+  saleVoidInFlight.add(saleId);
+  try {
+    const sale = await idbGet<Sale>('sales', saleId);
+    if (!sale) throw new Error('Venta no encontrada.');
+    if (sale.status !== 'completed') {
+      throw new Error('Esta operación ya fue anulada o devuelta.');
     }
+
+    const existingReturns = (await idbGetAll<SaleReturn>('sale_returns')).filter((r) => r.sale_id === sale.id);
+    if (existingReturns.length > 0) {
+      throw new Error(
+        'Esta venta ya tiene devoluciones parciales registradas y no puede anularse totalmente. Usá "Devolución parcial" para devolver el remanente.'
+      );
+    }
+
+    const now = new Date().toISOString();
+    const voidTxId = generateUUID();
+    const deviceId = getDeviceId();
+
+    const updatedSale: Sale = {
+      ...sale,
+      status: newStatus,
+      void_reason: cleanReason,
+      synced: false,
+    };
+    await idbPut('sales', updatedSale);
+
+    // 1. Reintegro local de stock (el servidor reintegra atómicamente en sync_venta_anulacion; no encolar inventory_movement duplicado)
+    for (const item of sale.items) {
+      const prod = await idbGet<Product>('products', item.product_id);
+      if (prod) {
+        const prevStock = prod.stock;
+        const newStock = Number((prevStock + item.quantity).toFixed(3));
+        const updatedProd: Product = { ...prod, stock: newStock, updated_at: now };
+        await idbPut('products', updatedProd);
+
+        const itemKey = item.id || item.product_id;
+        const mov: InventoryMovement = {
+          id: generateUUID(),
+          client_tx_id: `${voidTxId}_void_item_${itemKey}`,
+          product_id: prod.id,
+          product_name: prod.name,
+          type: 'return',
+          quantity_delta: item.quantity,
+          previous_stock: prevStock,
+          new_stock: newStock,
+          unit_cost: item.unit_cost,
+          reason: `${newStatus === 'voided' ? 'Anulación' : 'Devolución'} ${sale.receipt_number}: ${cleanReason}`,
+          user_name: userName,
+          authorized_negative: false,
+          synced: false,
+          created_at: now,
+        };
+        await idbPut('inventory_movements', mov);
+      }
+    }
+
+    // 2. Reversión de cuenta corriente si hubo pago en cuenta_corriente
+    const creditVoidAmount = Number(
+      sale.payments
+        .filter((p) => p.method === 'cuenta_corriente')
+        .reduce((acc, p) => acc + p.amount, 0)
+        .toFixed(2)
+    );
+    if (creditVoidAmount > 0 && sale.customer_id) {
+      const cust = await idbGet<Customer>('customers', sale.customer_id);
+      if (cust) {
+        const prevBal = cust.balance;
+        const newBal = Number((prevBal - creditVoidAmount).toFixed(2));
+        await idbPut('customers', { ...cust, balance: newBal, updated_at: now });
+
+        const ccRetMov: CustomerAccountMovement = {
+          id: generateUUID(),
+          client_tx_id: `${voidTxId}_cc_void`,
+          customer_id: cust.id,
+          type: 'credit_return',
+          amount: creditVoidAmount,
+          previous_balance: prevBal,
+          new_balance: newBal,
+          payment_method: 'cuenta_corriente',
+          sale_id: sale.id,
+          reason: `Anulación venta fiada ${sale.receipt_number}: ${cleanReason}`,
+          device_id: deviceId,
+          user_name: userName,
+          synced: false,
+          created_at: now,
+        };
+        await idbPut('customer_movements', ccRetMov);
+        await addAuditLog(
+          'ANULACION_CUENTA_CORRIENTE',
+          'customer',
+          cust.id,
+          { sale_id: sale.id, receipt_number: sale.receipt_number, credit_refund: creditVoidAmount, new_balance: newBal },
+          userName
+        );
+      }
+    }
+
+    // 3. Reintegro de efectivo neto: solo en caja abierta; si no hay caja abierta, no altera cierres históricos y queda trazado en auditoría
+    const cashPaidRaw = sale.payments
+      .filter((p) => p.method === 'efectivo')
+      .reduce((acc, p) => acc + p.amount, 0);
+    const cashVoidAmount = Math.max(0, Number((cashPaidRaw - (sale.change_given || 0)).toFixed(2)));
+    const allSessions = await idbGetAll<CashSession>('cash_sessions');
+    const openSession = allSessions.find((s) => s.status === 'open') || null;
+
+    let cashRefundStatus = 'not_applicable';
+    if (cashVoidAmount > 0) {
+      if (openSession) {
+        const cashMov: CashMovement = {
+          id: generateUUID(),
+          client_tx_id: `${voidTxId}_cash_void`,
+          session_id: openSession.id,
+          type: 'expense',
+          amount: cashVoidAmount,
+          payment_method: 'efectivo',
+          reason: `Anulación venta ${sale.receipt_number}: ${cleanReason}`,
+          device_id: deviceId,
+          user_name: userName,
+          synced: false,
+          created_at: now,
+        };
+        await idbPut('cash_movements', cashMov);
+        await enqueueSync('cash_movement', cashMov, cashMov.client_tx_id);
+        cashRefundStatus = 'registered_in_open_session';
+      } else {
+        cashRefundStatus = 'outside_open_cash_session';
+      }
+    }
+
+    await enqueueSync(
+      'sale_void',
+      {
+        ...updatedSale,
+        void_tx_id: voidTxId,
+        void_user_name: userName,
+        void_device_id: deviceId,
+        cash_session_id: openSession?.id || null,
+      },
+      voidTxId
+    );
+    await addAuditLog(
+      newStatus === 'voided' ? 'ANULACION_VENTA' : 'DEVOLUCION_VENTA',
+      'sale',
+      sale.id,
+      {
+        receipt_number: sale.receipt_number,
+        total: sale.total,
+        reason: cleanReason,
+        credit_refund_amount: creditVoidAmount,
+        cash_refund_amount: cashVoidAmount,
+        cash_refund_status: cashRefundStatus,
+        cash_session_id: openSession?.id || null,
+      },
+      userName
+    );
+
+    return updatedSale;
+  } finally {
+    saleVoidInFlight.delete(saleId);
   }
-
-  await enqueueSync('sale_void', updatedSale);
-  await addAuditLog(
-    newStatus === 'voided' ? 'ANULACION_VENTA' : 'DEVOLUCION_VENTA',
-    'sale',
-    sale.id,
-    { receipt_number: sale.receipt_number, total: sale.total, reason },
-    userName
-  );
-
-  return updatedSale;
 }
 
 export async function getReturnedQuantitiesBySaleItem(saleId: string): Promise<Record<string, number>> {

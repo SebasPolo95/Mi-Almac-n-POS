@@ -111,9 +111,29 @@ export async function recoverUnsyncedLocalRecords(): Promise<number> {
     recovered++;
   };
 
+  const existingSaleVoidTxIds = new Set(
+    queue
+      .filter((q) => q.entity_type === 'sale_void')
+      .map((q) => (q.payload as Sale | undefined)?.client_tx_id)
+      .filter((v): v is string => Boolean(v))
+  );
+
   for (const s of sales) {
     if (!s.synced) {
-      await enqueueIfMissing(s.client_tx_id, s.status === 'completed' ? 'sale' : 'sale_void', s);
+      if (s.status === 'completed') {
+        await enqueueIfMissing(s.client_tx_id, 'sale', s);
+      } else if (s.status === 'voided') {
+        // Si la venta fue creada y anulada offline, garantizar que primero exista 'sale' en la cola y luego 'sale_void'
+        if (!existingTxIds.has(s.client_tx_id) && !existingSaleVoidTxIds.has(s.client_tx_id)) {
+          await enqueueIfMissing(s.client_tx_id, 'sale', { ...s, status: 'completed', void_reason: undefined });
+        }
+        if (!existingSaleVoidTxIds.has(s.client_tx_id)) {
+          existingSaleVoidTxIds.add(s.client_tx_id);
+          await enqueueIfMissing(`${s.client_tx_id}_void`, 'sale_void', s);
+        }
+      } else {
+        await enqueueIfMissing(s.client_tx_id, 'sale', s);
+      }
     }
   }
   for (const sr of saleReturns) {
@@ -236,18 +256,37 @@ export async function runSyncQueue(options?: { forceFullPull?: boolean }): Promi
   }
 
   const queue = await idbGetAll<SyncQueueItem>('sync_queue');
+  const entityOrder = (t: SyncQueueItem['entity_type']): number => {
+    if (t === 'sale') return 1;
+    if (t === 'sale_return') return 2;
+    if (t === 'sale_void') return 3;
+    return 0;
+  };
+
   const pending = queue
     .filter((q) => {
       const st = q.status as string;
       return st === 'pending' || st === 'failed' || st === 'error' || st === 'processing' || st === 'syncing';
     })
-    .sort((a, b) => a.created_at.localeCompare(b.created_at));
+    .sort((a, b) => {
+      const cmp = a.created_at.localeCompare(b.created_at);
+      if (cmp !== 0) return cmp;
+      return entityOrder(a.entity_type) - entityOrder(b.entity_type);
+    });
 
   let succeeded = 0;
   let conflicts = 0;
   let failed = 0;
+  const blockedSaleClientTxIds = new Set<string>();
 
   for (const item of pending) {
+    if (item.entity_type === 'sale_void') {
+      const targetSaleTxId = (item.payload as Sale | undefined)?.client_tx_id;
+      if (targetSaleTxId && blockedSaleClientTxIds.has(targetSaleTxId)) {
+        // Si la creación de la venta falló en este ciclo, mantener la anulación pendiente sin incrementar reintentos
+        continue;
+      }
+    }
     try {
       await idbPut('sync_queue', { ...item, status: 'processing', updated_at: new Date().toISOString() });
 
@@ -276,10 +315,32 @@ export async function runSyncQueue(options?: { forceFullPull?: boolean }): Promi
           await idbPut('sales', { ...sale, synced: true });
           confirmed = true;
         } else if (item.entity_type === 'sale_void') {
-          const sale = item.payload as Sale;
-          await backendSyncSaleVoid(sale);
-          await idbPut('sales', { ...sale, synced: true });
-          confirmed = true;
+          const sale = item.payload as Sale & {
+            void_tx_id?: string;
+            void_user_name?: string;
+            void_device_id?: string;
+            cash_session_id?: string | null;
+          };
+          try {
+            await backendSyncSaleVoid(sale);
+            const currentLocal = await idbGet<Sale>('sales', sale.id);
+            await idbPut('sales', { ...(currentLocal || sale), status: 'voided', void_reason: sale.void_reason, synced: true });
+            confirmed = true;
+          } catch (err) {
+            if (err instanceof BackendHttpError && err.status === 409) {
+              conflicts++;
+              await idbPut('sync_queue', {
+                ...item,
+                status: 'conflict',
+                attempts: item.attempts + 1,
+                conflict_details: err.data,
+                last_error: err.message,
+                updated_at: new Date().toISOString(),
+              });
+              continue;
+            }
+            throw err;
+          }
         } else if (item.entity_type === 'sale_return') {
           const ret = item.payload as SaleReturn;
           try {
@@ -533,6 +594,10 @@ export async function runSyncQueue(options?: { forceFullPull?: boolean }): Promi
       await idbDelete('sync_queue', item.id);
       succeeded++;
     } catch (err) {
+      if (item.entity_type === 'sale') {
+        const failedSaleTxId = (item.payload as Sale | undefined)?.client_tx_id || item.client_tx_id;
+        if (failedSaleTxId) blockedSaleClientTxIds.add(failedSaleTxId);
+      }
       failed++;
       const message = err instanceof Error ? err.message : 'Error de red o servidor';
       await idbPut('sync_queue', {

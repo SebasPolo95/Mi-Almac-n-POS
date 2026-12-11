@@ -199,13 +199,24 @@ export async function backendSyncSale(sale: Sale & { allow_negative_stock?: bool
   });
 }
 
-export async function backendSyncSaleVoid(sale: Sale) {
-  return apiFetch<{ status: string }>('/api/rpc/sync_venta_anulacion', {
+export async function backendSyncSaleVoid(
+  sale: Sale & {
+    void_tx_id?: string;
+    void_user_name?: string;
+    void_device_id?: string;
+    cash_session_id?: string | null;
+  }
+) {
+  return apiFetch<{ status: string; venta_id?: string }>('/api/rpc/sync_venta_anulacion', {
     method: 'POST',
     body: JSON.stringify({
       client_tx_id: sale.client_tx_id,
+      void_tx_id: sale.void_tx_id || null,
       estado: sale.status,
       motivo_anulacion: sale.void_reason || '',
+      usuario_nombre: sale.void_user_name || sale.user_name,
+      device_id: sale.void_device_id || sale.device_id,
+      cash_session_id: sale.cash_session_id ?? null,
     }),
   });
 }

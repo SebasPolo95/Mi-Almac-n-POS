@@ -7,7 +7,7 @@ import { formatARS, formatDateTimeAR } from '../utils/format';
 import { TicketModal } from '../components/TicketModal';
 
 export const SalesHistoryPage: React.FC = () => {
-  const { sales, saleReturns, settings, currentUser, permissions, refreshData, triggerSync, notify } = useApp();
+  const { sales, saleReturns, openCashSession, settings, currentUser, permissions, refreshData, triggerSync, notify } = useApp();
   const [search, setSearch] = useState('');
   const [selectedSale, setSelectedSale] = useState<Sale | null>(null);
   const [voidTarget, setVoidTarget] = useState<Sale | null>(null);
@@ -85,6 +85,7 @@ export const SalesHistoryPage: React.FC = () => {
     if (!voidTarget || submitting) return;
     setSubmitting(true);
     try {
+      const hadCash = voidTarget.payments.some((p) => p.method === 'efectivo') && !openCashSession;
       await voidOrReturnSale(
         voidTarget.id,
         'voided',
@@ -95,7 +96,12 @@ export const SalesHistoryPage: React.FC = () => {
       setReason('');
       await refreshData();
       if (navigator.onLine) triggerSync();
-      notify('Anulación registrada en auditoría y stock reintegrado.', 'success');
+      notify(
+        hadCash
+          ? 'Anulación registrada. Sin caja abierta: el egreso de efectivo quedó en auditoría sin alterar cierres históricos.'
+          : 'Anulación registrada en auditoría, stock y cuentas actualizadas.',
+        'success'
+      );
     } catch (err) {
       notify(err instanceof Error ? err.message : 'No se pudo procesar.', 'error');
     } finally {
@@ -223,17 +229,19 @@ export const SalesHistoryPage: React.FC = () => {
                               >
                                 <RotateCcw size={15} />
                               </button>
-                              <button
-                                className="btn btn-outline"
-                                style={{ minHeight: 34, padding: '4px 10px', color: 'var(--danger)' }}
-                                onClick={() => {
-                                  setReason('');
-                                  setVoidTarget(s);
-                                }}
-                                title="Anular Venta"
-                              >
-                                <Ban size={15} />
-                              </button>
+                              {!retSummary && (
+                                <button
+                                  className="btn btn-outline"
+                                  style={{ minHeight: 34, padding: '4px 10px', color: 'var(--danger)' }}
+                                  onClick={() => {
+                                    setReason('');
+                                    setVoidTarget(s);
+                                  }}
+                                  title="Anular Venta"
+                                >
+                                  <Ban size={15} />
+                                </button>
+                              )}
                             </>
                           )}
                         </div>

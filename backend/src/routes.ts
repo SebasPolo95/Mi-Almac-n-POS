@@ -721,16 +721,191 @@ router.post('/rpc/sync_venta', requireAuth, requireRoles('admin', 'encargado', '
 
 // 5. ENDPOINTS IDEMPOTENTES PARA ANULACIONES, INVENTARIO, CAJA, AUDITORÍA Y CONFIGURACIÓN
 router.post('/rpc/sync_venta_anulacion', requireAuth, requireRoles('admin', 'encargado'), async (req, res) => {
-  const { client_tx_id, estado, motivo_anulacion } = req.body || {};
-  if (!client_tx_id || !['voided', 'returned'].includes(estado)) {
-    res.status(400).json({ error: 'Datos de anulación/devolución inválidos.' });
+  const body = req.body || {};
+  const clientTxId = String(body.client_tx_id || '').trim();
+  const estado = String(body.estado || 'voided').trim();
+  const motivo = String(body.motivo_anulacion || '').trim();
+  const actorUser = (req as Request & { user?: AuthUser }).user;
+  const usuarioNombre = String(body.usuario_nombre || actorUser?.nombre_completo || actorUser?.email || 'Admin').trim();
+  const deviceId = String(body.device_id || '').trim();
+  const cashSessionId = body.cash_session_id ? String(body.cash_session_id).trim() : null;
+
+  if (!clientTxId || estado !== 'voided' || !motivo) {
+    res.status(400).json({ error: 'Datos de anulación inválidos (client_tx_id, estado=voided y motivo_anulacion obligatorios).' });
     return;
   }
-  await pool.query(
-    `UPDATE ventas SET estado = $1, motivo_anulacion = $2 WHERE client_tx_id = $3`,
-    [estado, String(motivo_anulacion || ''), client_tx_id]
-  );
-  res.json({ status: 'synced' });
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    // Lock transaccional anclado a la venta para garantizar idempotencia entre dispositivos simultáneos
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [clientTxId]);
+
+    const { rows: ventaRows } = await client.query(
+      'SELECT * FROM ventas WHERE client_tx_id = $1 FOR UPDATE',
+      [clientTxId]
+    );
+    if (ventaRows.length === 0) {
+      await client.query('ROLLBACK');
+      res.status(404).json({ error: 'Venta no encontrada en el servidor. Se reintentará tras sincronizar la venta.' });
+      return;
+    }
+
+    const venta = ventaRows[0];
+    if (venta.estado === 'voided') {
+      await client.query('COMMIT');
+      res.json({ status: 'already_synced', venta_id: venta.id });
+      return;
+    }
+
+    // Validación autoritativa en PostgreSQL contra devoluciones parciales previas
+    const { rows: retCountRows } = await client.query(
+      'SELECT COUNT(*)::int AS total FROM devoluciones_venta WHERE venta_id = $1::uuid',
+      [venta.id]
+    );
+    if ((retCountRows[0]?.total || 0) > 0 || venta.estado === 'returned') {
+      await client.query('ROLLBACK');
+      res.status(409).json({
+        error: 'La venta ya posee devoluciones parciales registradas y no puede anularse totalmente. Usá devolución parcial para el remanente.',
+      });
+      return;
+    }
+
+    await client.query(
+      'UPDATE ventas SET estado = $1, motivo_anulacion = $2 WHERE id = $3::uuid',
+      ['voided', motivo, venta.id]
+    );
+
+    // 1. Reintegro de stock desde tabla autoritativa venta_items con clave estable vinculada a venta.id
+    const { rows: soldItems } = await client.query(
+      'SELECT id, producto_id, producto_nombre, cantidad, costo_unitario FROM venta_items WHERE venta_id = $1::uuid ORDER BY id ASC',
+      [venta.id]
+    );
+
+    for (const item of soldItems) {
+      const qty = Number(item.cantidad) || 0;
+      if (qty <= 0) continue;
+
+      const { rows: prodRows } = await client.query(
+        'SELECT id, stock_actual FROM productos WHERE id = $1::uuid FOR UPDATE',
+        [item.producto_id]
+      );
+      if (prodRows.length === 0) continue;
+
+      const prevStock = Number(prodRows[0].stock_actual) || 0;
+      const newStock = Number((prevStock + qty).toFixed(3));
+      const movClientTxId = `void_${venta.id}_item_${item.id}`;
+
+      const { rows: movIns } = await client.query(
+        `INSERT INTO movimientos_inventario (client_tx_id, producto_id, tipo, cantidad_delta, stock_anterior, stock_nuevo, costo_unitario, motivo, usuario_nombre, autorizado_negativo)
+         VALUES ($1, $2::uuid, 'return', $3, $4, $5, $6, $7, $8, false)
+         ON CONFLICT (client_tx_id) DO NOTHING
+         RETURNING id`,
+        [
+          movClientTxId,
+          item.producto_id,
+          qty,
+          prevStock,
+          newStock,
+          item.costo_unitario || 0,
+          `Anulación ${venta.numero_comprobante}: ${motivo}`,
+          usuarioNombre,
+        ]
+      );
+
+      if (movIns.length > 0) {
+        await client.query(
+          'UPDATE productos SET stock_actual = $1, actualizado_en = now(), version = version + 1 WHERE id = $2::uuid',
+          [newStock, item.producto_id]
+        );
+      }
+    }
+
+    // 2. Reversión de cuenta corriente y cálculo de efectivo neto desde tabla autoritativa venta_pagos
+    const { rows: payRows } = await client.query(
+      `SELECT
+         COALESCE(SUM(CASE WHEN metodo = 'cuenta_corriente' THEN monto ELSE 0 END), 0)::numeric AS total_cc,
+         COALESCE(SUM(CASE WHEN metodo = 'efectivo' THEN monto ELSE 0 END), 0)::numeric AS total_efectivo
+       FROM venta_pagos
+       WHERE venta_id = $1::uuid`,
+      [venta.id]
+    );
+    const creditVoidAmount = Number(Number(payRows[0]?.total_cc || 0).toFixed(2));
+    const cashPaidRaw = Number(payRows[0]?.total_efectivo || 0);
+    const changeGiven = Number(venta.vuelto_entregado || 0);
+    const cashVoidAmount = Math.max(0, Number((cashPaidRaw - changeGiven).toFixed(2)));
+
+    if (creditVoidAmount > 0 && venta.cliente_id) {
+      const { rows: cliRows } = await client.query(
+        'SELECT id, saldo_actual FROM clientes WHERE id = $1::uuid FOR UPDATE',
+        [venta.cliente_id]
+      );
+      if (cliRows.length > 0) {
+        const prevBal = Number(cliRows[0].saldo_actual) || 0;
+        const newBal = Number((prevBal - creditVoidAmount).toFixed(2));
+        const ccClientTxId = `void_${venta.id}_cc_return`;
+
+        const { rows: ccIns } = await client.query(
+          `INSERT INTO movimientos_cuenta_corriente (client_tx_id, cliente_id, tipo, monto, saldo_anterior, saldo_nuevo, metodo_pago, venta_id, motivo, device_id, usuario_nombre)
+           VALUES ($1, $2::uuid, 'credit_return', $3, $4, $5, 'cuenta_corriente', $6::uuid, $7, $8, $9)
+           ON CONFLICT (client_tx_id) DO NOTHING
+           RETURNING id`,
+          [
+            ccClientTxId,
+            venta.cliente_id,
+            creditVoidAmount,
+            prevBal,
+            newBal,
+            venta.id,
+            `Anulación venta fiada ${venta.numero_comprobante}: ${motivo}`,
+            deviceId,
+            usuarioNombre,
+          ]
+        );
+        if (ccIns.length > 0) {
+          await client.query(
+            'UPDATE clientes SET saldo_actual = $1, version = version + 1, actualizado_en = now() WHERE id = $2::uuid',
+            [newBal, venta.cliente_id]
+          );
+        }
+      }
+    }
+
+    // 3. Trazabilidad en auditoría con clave estable vinculada a venta.id
+    await client.query(
+      `INSERT INTO auditoria (client_tx_id, accion, entidad, entidad_id, detalle, device_id, usuario_nombre)
+       VALUES ($1, 'ANULACION_VENTA', 'sale', $2, $3::jsonb, $4, $5)
+       ON CONFLICT (client_tx_id) DO NOTHING`,
+      [
+        `void_${venta.id}_audit`,
+        venta.id,
+        JSON.stringify({
+          numero_comprobante: venta.numero_comprobante,
+          motivo,
+          monto_total: Number(venta.total),
+          monto_cta_cte_revertido: creditVoidAmount,
+          monto_efectivo_neto: cashVoidAmount,
+          sesion_caja_reintegro_id: cashSessionId,
+          reintegro_efectivo_fuera_de_caja: cashVoidAmount > 0 && !cashSessionId,
+        }),
+        deviceId,
+        usuarioNombre,
+      ]
+    );
+
+    await client.query('COMMIT');
+    res.json({
+      status: 'synced',
+      venta_id: venta.id,
+      monto_cta_cte_revertido: creditVoidAmount,
+      monto_efectivo_neto: cashVoidAmount,
+    });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    res.status(500).json({ error: sanitizeErrorMessage(err) });
+  } finally {
+    client.release();
+  }
 });
 
 router.post('/rpc/sync_devolucion_parcial', requireAuth, requireRoles('admin', 'encargado'), async (req, res) => {
