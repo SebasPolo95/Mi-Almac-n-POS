@@ -48,6 +48,9 @@ export const CashCloseModal: React.FC<CashCloseModalProps> = ({ session, setting
       ...(snap
         ? [
             `Ventas (${snap.sales_count}): ${formatARS(snap.sales_total)}`,
+            ...((snap.cash_returns_total || 0) > 0
+              ? [`Devoluciones en efectivo: -${formatARS(snap.cash_returns_total || 0)}`]
+              : []),
             `Efectivo ventas (neto): ${formatARS(snap.cash_sales_net)}`,
             `Pagos electrónicos: ${formatARS(snap.electronic_total)}`,
             `Ingresos manuales: +${formatARS(snap.manual_income_total)}`,
@@ -120,6 +123,12 @@ export const CashCloseModal: React.FC<CashCloseModalProps> = ({ session, setting
                   <span>Ventas ({snap.sales_count}):</span>
                   <span>{formatARS(snap.sales_total)}</span>
                 </div>
+                {(snap.cash_returns_total || 0) > 0 && (
+                  <div style={{ display: 'flex', justifyContent: 'space-between', color: '#dc2626' }}>
+                    <span>Devoluciones en efectivo:</span>
+                    <span>-{formatARS(snap.cash_returns_total || 0)}</span>
+                  </div>
+                )}
                 <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                   <span>Ingresos manuales:</span>
                   <span>+{formatARS(snap.manual_income_total)}</span>

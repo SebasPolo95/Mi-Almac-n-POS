@@ -128,6 +128,7 @@ export interface SaleReturn {
   total_refund: number;
   credit_refund_amount?: number;
   cash_refund_amount?: number;
+  cash_session_id?: string | null;
   reason: string;
   user_name: string;
   device_id: string;
@@ -180,6 +181,8 @@ export interface CashCloseSnapshot {
   opening_amount: number;
   sales_count: number;
   sales_total: number;
+  cash_sales_gross?: number;
+  cash_returns_total?: number;
   cash_sales_net: number;
   electronic_total: number;
   payments_by_method: Record<PaymentMethod, number>;

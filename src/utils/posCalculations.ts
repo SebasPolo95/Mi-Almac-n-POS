@@ -1,4 +1,4 @@
-import { SaleItem, SalePayment } from '../types';
+import { CashMovement, CashSession, PaymentMethod, Sale, SaleItem, SalePayment, SaleReturn } from '../types';
 
 /**
  * Recargo sobre costo (markup): ((precio_venta - precio_costo) / precio_costo) * 100
@@ -178,4 +178,142 @@ export function calculateWeightedAverageCost(
   }
   const weighted = (safeCurStock * safeCurCost + safeAdded * safeNewCost) / (safeCurStock + safeAdded);
   return Number(weighted.toFixed(2));
+}
+
+export interface CashSessionSummary {
+  salesCount: number;
+  salesTotal: number;
+  paymentsByMethod: Record<PaymentMethod, number>;
+  cashSalesGross: number;
+  cashReturnsTotal: number;
+  cashReturnsAlreadyInMovements: number;
+  cashSalesNet: number;
+  electronicTotal: number;
+  manualIncome: number;
+  manualExpense: number;
+  manualWithdrawal: number;
+  expectedCash: number;
+}
+
+/**
+ * Fuente única de verdad para el cálculo de efectivo disponible y cierre de caja.
+ * Contempla ventas completed y returned (por devoluciones parciales sucesivas),
+ * descuenta devoluciones parciales en efectivo y evita doble descuento si existe cash_movement asociado.
+ */
+export interface ComputeCashSessionSummaryParams {
+  session: CashSession;
+  sales: Sale[];
+  saleReturns: SaleReturn[];
+  cashMovements: CashMovement[];
+}
+
+export function computeCashSessionSummary(params: ComputeCashSessionSummaryParams): CashSessionSummary {
+  const { session, sales, saleReturns, cashMovements } = params;
+  const paymentsByMethod = {
+    efectivo: 0,
+    transferencia: 0,
+    mercadopago: 0,
+    debito: 0,
+    credito: 0,
+    cuenta_corriente: 0,
+  };
+
+  let salesCount = 0;
+  let salesTotal = 0;
+  const salesById = new Map();
+  for (const s of sales) {
+    salesById.set(s.id, s);
+    if ((s.status !== 'completed' && s.status !== 'returned') || s.cash_session_id !== session.id) continue;
+    salesCount++;
+    salesTotal = Number((salesTotal + (Number(s.total) || 0)).toFixed(2));
+    for (const p of s.payments || []) {
+      if (p.method === 'efectivo') {
+        paymentsByMethod.efectivo = Number(
+          (paymentsByMethod.efectivo + Math.max(0, (Number(p.amount) || 0) - (Number(s.change_given) || 0))).toFixed(2)
+        );
+      } else {
+        paymentsByMethod[p.method] = Number((paymentsByMethod[p.method] + (Number(p.amount) || 0)).toFixed(2));
+      }
+    }
+  }
+
+  let cashReturnsTotal = 0;
+  let cashReturnsAlreadyInMovements = 0;
+  for (const ret of saleReturns) {
+    const parentSale = salesById.get(ret.sale_id);
+    const belongsToSession =
+      ret.cash_session_id !== undefined
+        ? ret.cash_session_id === session.id
+        : parentSale?.cash_session_id === session.id;
+    if (!belongsToSession) continue;
+
+    const rawCashRefund =
+      ret.cash_refund_amount !== undefined
+        ? Number(ret.cash_refund_amount) || 0
+        : Math.max(0, (Number(ret.total_refund) || 0) - (Number(ret.credit_refund_amount) || 0));
+    const cashRefund = Math.max(0, Number(rawCashRefund.toFixed(2)));
+    if (cashRefund <= 0) continue;
+
+    cashReturnsTotal = Number((cashReturnsTotal + cashRefund).toFixed(2));
+
+    const hasAssociatedMovement = cashMovements.some(
+      (m) =>
+        m.session_id === session.id &&
+        m.type === 'expense' &&
+        m.payment_method === 'efectivo' &&
+        (m.client_tx_id === `${ret.client_tx_id}_cash_ret` ||
+          m.client_tx_id === ret.client_tx_id ||
+          (Boolean(ret.client_tx_id) && m.reason.includes(ret.client_tx_id)) ||
+          (Boolean(ret.id) && m.reason.includes(ret.id)))
+    );
+    if (hasAssociatedMovement) {
+      cashReturnsAlreadyInMovements = Number((cashReturnsAlreadyInMovements + cashRefund).toFixed(2));
+    }
+  }
+
+  let manualIncome = 0;
+  let manualExpense = 0;
+  let manualWithdrawal = 0;
+  let cashMovDelta = 0;
+  for (const m of cashMovements) {
+    if (m.session_id !== session.id) continue;
+    const amt = Number(m.amount) || 0;
+    if (m.type === 'income') manualIncome = Number((manualIncome + amt).toFixed(2));
+    else if (m.type === 'expense') manualExpense = Number((manualExpense + amt).toFixed(2));
+    else if (m.type === 'withdrawal') manualWithdrawal = Number((manualWithdrawal + amt).toFixed(2));
+
+    if (m.payment_method === 'efectivo') {
+      cashMovDelta = m.type === 'income' ? Number((cashMovDelta + amt).toFixed(2)) : Number((cashMovDelta - amt).toFixed(2));
+    }
+  }
+
+  const cashSalesGross = paymentsByMethod.efectivo;
+  const cashReturnsToDeduct = Math.max(0, Number((cashReturnsTotal - cashReturnsAlreadyInMovements).toFixed(2)));
+  const cashSalesNet = Number((cashSalesGross - cashReturnsTotal).toFixed(2));
+  const electronicTotal = Number(
+    (
+      paymentsByMethod.transferencia +
+      paymentsByMethod.mercadopago +
+      paymentsByMethod.debito +
+      paymentsByMethod.credito
+    ).toFixed(2)
+  );
+  const expectedCash = Number(
+    ((Number(session.opening_amount) || 0) + cashSalesGross - cashReturnsToDeduct + cashMovDelta).toFixed(2)
+  );
+
+  return {
+    salesCount,
+    salesTotal,
+    paymentsByMethod,
+    cashSalesGross,
+    cashReturnsTotal,
+    cashReturnsAlreadyInMovements,
+    cashSalesNet,
+    electronicTotal,
+    manualIncome,
+    manualExpense,
+    manualWithdrawal,
+    expectedCash,
+  };
 }

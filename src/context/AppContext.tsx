@@ -22,6 +22,7 @@ import { getStoreSettings } from '../db/repository';
 import { getCurrentUser, getPermissionsForRole, ROLE_PERMISSIONS } from '../services/authService';
 import { getBackendToken, isSelfHostedBackendConfigured, subscribePosRealtime } from '../services/posBackendClient';
 import { getSyncMetaMap, pullCatalogIncremental, runSyncQueue, SyncRunResult } from '../sync/syncEngine';
+import { computeCashSessionSummary } from '../utils/posCalculations';
 
 interface ToastMessage {
   id: number;
@@ -232,21 +233,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const cashAvailableNow = useMemo(() => {
     if (!openCashSession) return 0;
-    const cashSales = sales
-      .filter((s) => s.status === 'completed' && s.cash_session_id === openCashSession.id)
-      .reduce((acc, s) => {
-        const cashPaid = s.payments
-          .filter((p) => p.method === 'efectivo')
-          .reduce((pAcc, p) => pAcc + p.amount, 0);
-        return acc + Math.max(0, cashPaid - s.change_given);
-      }, 0);
-
-    const movDelta = cashMovements
-      .filter((m) => m.session_id === openCashSession.id && m.payment_method === 'efectivo')
-      .reduce((acc, m) => (m.type === 'income' ? acc + m.amount : acc - m.amount), 0);
-
-    return Number((openCashSession.opening_amount + cashSales + movDelta).toFixed(2));
-  }, [openCashSession, sales, cashMovements]);
+    return computeCashSessionSummary({
+      session: openCashSession,
+      sales,
+      saleReturns,
+      cashMovements,
+    }).expectedCash;
+  }, [openCashSession, sales, saleReturns, cashMovements]);
 
   const permissions = useMemo(
     () => getPermissionsForRole(currentUser?.role),

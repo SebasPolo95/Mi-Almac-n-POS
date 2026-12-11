@@ -9,6 +9,7 @@ import {
 } from '../types';
 import { addCashMovement, closeCashSession, openCashSession } from '../db/repository';
 import { formatARS, formatDateTimeAR } from '../utils/format';
+import { computeCashSessionSummary } from '../utils/posCalculations';
 import { CashCloseModal } from '../components/CashCloseModal';
 
 export const CashPage: React.FC = () => {
@@ -18,6 +19,7 @@ export const CashPage: React.FC = () => {
     cashSessions,
     cashMovements,
     sales,
+    saleReturns,
     settings,
     currentUser,
     permissions,
@@ -38,36 +40,27 @@ export const CashPage: React.FC = () => {
   const [submittingClose, setSubmittingClose] = useState(false);
   const [selectedClosedSession, setSelectedClosedSession] = useState<CashSession | null>(null);
 
-  // Separación clara entre efectivo y pagos electrónicos en la sesión actual
-  const sessionPaymentBreakdown = useMemo(() => {
-    const totals: Record<PaymentMethod, number> = {
-      efectivo: 0,
-      transferencia: 0,
-      mercadopago: 0,
-      debito: 0,
-      credito: 0,
-      cuenta_corriente: 0,
-    };
-    if (!currentSession) return totals;
+  // Resumen centralizado de la sesión actual (ventas, devoluciones parciales en efectivo y movimientos)
+  const sessionSummary = useMemo(() => {
+    if (!currentSession) return null;
+    return computeCashSessionSummary({
+      session: currentSession,
+      sales,
+      saleReturns,
+      cashMovements,
+    });
+  }, [currentSession, sales, saleReturns, cashMovements]);
 
-    for (const s of sales) {
-      if (s.status !== 'completed' || s.cash_session_id !== currentSession.id) continue;
-      for (const p of s.payments) {
-        if (p.method === 'efectivo') {
-          totals.efectivo += Math.max(0, p.amount - s.change_given);
-        } else {
-          totals[p.method] += p.amount;
-        }
-      }
-    }
-    return totals;
-  }, [currentSession, sales]);
+  const sessionPaymentBreakdown: Record<PaymentMethod, number> = sessionSummary?.paymentsByMethod || {
+    efectivo: 0,
+    transferencia: 0,
+    mercadopago: 0,
+    debito: 0,
+    credito: 0,
+    cuenta_corriente: 0,
+  };
 
-  const electronicTotal =
-    sessionPaymentBreakdown.transferencia +
-    sessionPaymentBreakdown.mercadopago +
-    sessionPaymentBreakdown.debito +
-    sessionPaymentBreakdown.credito;
+  const electronicTotal = sessionSummary?.electronicTotal || 0;
 
   const currentMovements = useMemo(
     () => (currentSession ? cashMovements.filter((m) => m.session_id === currentSession.id) : []),
@@ -193,10 +186,12 @@ export const CashPage: React.FC = () => {
             <div className="card">
               <div className="kpi-label">Ventas en Efectivo (neto)</div>
               <div className="kpi-value" style={{ color: 'var(--accent)' }}>
-                {formatARS(sessionPaymentBreakdown.efectivo)}
+                {formatARS(sessionSummary?.cashSalesNet ?? sessionPaymentBreakdown.efectivo)}
               </div>
               <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
-                Ingresos físicos a cajón
+                {(sessionSummary?.cashReturnsTotal || 0) > 0
+                  ? `Bruto ${formatARS(sessionSummary?.cashSalesGross || 0)} − Dev. ${formatARS(sessionSummary?.cashReturnsTotal || 0)}`
+                  : 'Ingresos físicos a cajón'}
               </div>
             </div>
 
@@ -272,6 +267,11 @@ export const CashPage: React.FC = () => {
               </h3>
               <div style={{ padding: 10, borderRadius: 8, background: 'var(--surface-alt)', fontSize: '0.9rem' }}>
                 <div>Efectivo esperado en sistema: <strong>{formatARS(cashAvailableNow)}</strong></div>
+                {(sessionSummary?.cashReturnsTotal || 0) > 0 && (
+                  <div style={{ color: 'var(--danger)' }}>
+                    Devoluciones en efectivo: <strong>-{formatARS(sessionSummary?.cashReturnsTotal || 0)}</strong>
+                  </div>
+                )}
                 <div>Pagos electrónicos del turno: <strong>{formatARS(electronicTotal)}</strong></div>
               </div>
               <div>

@@ -30,7 +30,7 @@ import {
   generateUUID,
   getDeviceId,
 } from '../utils/format';
-import { calculateWeightedAverageCost, computeSaleTotals, validateAndComputePayments } from '../utils/posCalculations';
+import { calculateWeightedAverageCost, computeCashSessionSummary, computeSaleTotals, validateAndComputePayments } from '../utils/posCalculations';
 import { idbGet, idbGetAll, idbPut } from './indexedDb';
 
 const DEFAULT_SETTINGS: StoreSettings = {
@@ -727,6 +727,9 @@ export async function registerPartialReturn(params: {
     const creditRefundAmount = Math.min(totalRefund, remainingCreditDebt);
     const cashRefundAmount = Number((totalRefund - creditRefundAmount).toFixed(2));
 
+    const allCashSessionsForReturn = await idbGetAll<CashSession>('cash_sessions');
+    const openSessionForReturn = allCashSessionsForReturn.find((s) => s.status === 'open') || null;
+
     const saleReturn: SaleReturn = {
       id: generateUUID(),
       client_tx_id: clientTxId,
@@ -736,6 +739,7 @@ export async function registerPartialReturn(params: {
       total_refund: totalRefund,
       credit_refund_amount: creditRefundAmount,
       cash_refund_amount: cashRefundAmount,
+      cash_session_id: openSessionForReturn ? openSessionForReturn.id : null,
       reason: params.reason.trim(),
       user_name: params.userName,
       device_id: getDeviceId(),
@@ -919,7 +923,7 @@ export async function addCashMovement(params: {
 export async function closeCashSession(params: {
   sessionId: string;
   countedCash: number;
-  expectedCash: number;
+  expectedCash?: number;
   userName: string;
   notes?: string;
 }): Promise<CashSession> {
@@ -933,57 +937,21 @@ export async function closeCashSession(params: {
       throw new Error('La sesión de caja no está abierta.');
     }
 
-    const [allSales, allCashMovs] = await Promise.all([
+    const [allSales, allReturns, allCashMovs] = await Promise.all([
       idbGetAll<Sale>('sales'),
+      idbGetAll<SaleReturn>('sale_returns'),
       idbGetAll<CashMovement>('cash_movements'),
     ]);
 
-    const paymentsByMethod: Record<PaymentMethod, number> = {
-      efectivo: 0,
-      transferencia: 0,
-      mercadopago: 0,
-      debito: 0,
-      credito: 0,
-      cuenta_corriente: 0,
-    };
-    let salesCount = 0;
-    let salesTotal = 0;
-    for (const s of allSales) {
-      if (s.status !== 'completed' || s.cash_session_id !== session.id) continue;
-      salesCount++;
-      salesTotal = Number((salesTotal + s.total).toFixed(2));
-      for (const p of s.payments) {
-        if (p.method === 'efectivo') {
-          paymentsByMethod.efectivo = Number(
-            (paymentsByMethod.efectivo + Math.max(0, p.amount - s.change_given)).toFixed(2)
-          );
-        } else {
-          paymentsByMethod[p.method] = Number((paymentsByMethod[p.method] + p.amount).toFixed(2));
-        }
-      }
-    }
-
-    let manualIncome = 0;
-    let manualExpense = 0;
-    let manualWithdrawal = 0;
-    for (const m of allCashMovs) {
-      if (m.session_id !== session.id) continue;
-      if (m.type === 'income') manualIncome = Number((manualIncome + m.amount).toFixed(2));
-      else if (m.type === 'expense') manualExpense = Number((manualExpense + m.amount).toFixed(2));
-      else if (m.type === 'withdrawal') manualWithdrawal = Number((manualWithdrawal + m.amount).toFixed(2));
-    }
-
-    const electronicTotal = Number(
-      (
-        paymentsByMethod.transferencia +
-        paymentsByMethod.mercadopago +
-        paymentsByMethod.debito +
-        paymentsByMethod.credito
-      ).toFixed(2)
-    );
+    const summary = computeCashSessionSummary({
+      session,
+      sales: allSales,
+      saleReturns: allReturns,
+      cashMovements: allCashMovs,
+    });
 
     const closedAt = new Date().toISOString();
-    const expectedCash = Number(params.expectedCash.toFixed(2));
+    const expectedCash = summary.expectedCash;
     const countedCash = Number(params.countedCash.toFixed(2));
     const difference = Number((countedCash - expectedCash).toFixed(2));
     const finalNotes = params.notes || session.notes || '';
@@ -997,14 +965,16 @@ export async function closeCashSession(params: {
       closed_by: params.userName,
       closed_at: closedAt,
       opening_amount: session.opening_amount,
-      sales_count: salesCount,
-      sales_total: salesTotal,
-      cash_sales_net: paymentsByMethod.efectivo,
-      electronic_total: electronicTotal,
-      payments_by_method: paymentsByMethod,
-      manual_income_total: manualIncome,
-      manual_expense_total: manualExpense,
-      manual_withdrawal_total: manualWithdrawal,
+      sales_count: summary.salesCount,
+      sales_total: summary.salesTotal,
+      cash_sales_gross: summary.cashSalesGross,
+      cash_returns_total: summary.cashReturnsTotal,
+      cash_sales_net: summary.cashSalesNet,
+      electronic_total: summary.electronicTotal,
+      payments_by_method: summary.paymentsByMethod,
+      manual_income_total: summary.manualIncome,
+      manual_expense_total: summary.manualExpense,
+      manual_withdrawal_total: summary.manualWithdrawal,
       expected_cash: expectedCash,
       counted_cash: countedCash,
       difference,
