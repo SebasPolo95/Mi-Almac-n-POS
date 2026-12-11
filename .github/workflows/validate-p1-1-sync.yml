@@ -1,0 +1,120 @@
+name: Validar P1.1 (Sincronización Incremental Multi-Terminal + PostgreSQL 16)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  validate-p1-1-sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Descargar código
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Instalar cliente PostgreSQL 16 en runner
+        run: |
+          sudo apt-get update -qq
+          if ! sudo apt-get install -y -qq postgresql-client-16 curl; then
+            sudo apt-get install -y -qq curl ca-certificates gnupg lsb-release
+            sudo install -d /usr/share/postgresql-common/pgdg
+            sudo curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
+            echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq postgresql-client-16 curl
+          fi
+          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+          /usr/lib/postgresql/16/bin/psql --version
+
+      - name: Validar sintaxis, compilar Frontend/Backend y ejecutar pruebas unitarias
+        run: |
+          npm install
+          npm run build
+          npm --prefix backend install
+          npm --prefix backend run build
+          node --check public/sw.js
+          node --check tests/p1_1_postgres.integration.mjs
+          node --test tests/*.test.mjs
+
+      - name: Generar credenciales efímeras y validar docker compose config
+        run: |
+          PG_PASS="$(openssl rand -hex 16)"
+          JWT_SEC="$(openssl rand -hex 32)"
+          MINIO_USER="ci_minio_$(openssl rand -hex 4)"
+          MINIO_PASS="$(openssl rand -hex 16)"
+
+          echo "::add-mask::$PG_PASS"
+          echo "::add-mask::$JWT_SEC"
+          echo "::add-mask::$MINIO_USER"
+          echo "::add-mask::$MINIO_PASS"
+
+          cat > .env <<EOF
+          POSTGRES_DB=nexora_p11_ci
+          POSTGRES_USER=pos_p11_ci
+          POSTGRES_PASSWORD=${PG_PASS}
+          JWT_SECRET=${JWT_SEC}
+          MINIO_ROOT_USER=${MINIO_USER}
+          MINIO_ROOT_PASSWORD=${MINIO_PASS}
+          MINIO_BUCKET=pos-archivos
+          MINIO_PUBLIC_URL=http://127.0.0.1:9000
+          BACKUP_RETENTION_DAYS=30
+          TZ=America/Argentina/Cordoba
+          EOF
+
+          docker compose config >/dev/null
+          echo "docker compose config OK (sin secretos impresos)"
+
+      - name: Levantar PostgreSQL 16 y backend real con Docker Compose
+        run: |
+          if ! docker compose up -d --build postgres pgbouncer minio backend; then
+            docker compose logs postgres --tail=80 || true
+            docker compose logs backend --tail=80 || true
+            exit 1
+          fi
+
+          set -a && . ./.env && set +a
+          export PGHOST=127.0.0.1 PGPORT=5432 PGUSER="$POSTGRES_USER" PGPASSWORD="$POSTGRES_PASSWORD" PGDATABASE="$POSTGRES_DB"
+
+          for i in $(seq 1 30); do
+            if pg_isready -h 127.0.0.1 -p 5432 -U "$POSTGRES_USER" -d "$POSTGRES_DB" >/dev/null 2>&1; then
+              echo "PostgreSQL 16 saludable en intento $i"
+              break
+            fi
+            sleep 2
+          done
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:4000/health >/dev/null 2>&1; then
+              echo "Backend saludable en intento $i"
+              break
+            fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:4000/health
+          docker compose ps
+
+      - name: Aplicar migraciones idempotentes en PostgreSQL 16
+        run: |
+          set -a && . ./.env && set +a
+          export PGHOST=127.0.0.1 PGPORT=5432 PGUSER="$POSTGRES_USER" PGPASSWORD="$POSTGRES_PASSWORD" PGDATABASE="$POSTGRES_DB"
+
+          for mig in backend/db/migrations/*.sql; do
+            echo "Aplicando $mig..."
+            psql -v ON_ERROR_STOP=1 -f "$mig"
+          done
+
+      - name: Ejecutar pruebas de integración reales de P1.1 contra PostgreSQL 16
+        run: |
+          P11_INTEGRATION_URL=http://127.0.0.1:4000 node --test tests/p1_1_postgres.integration.mjs
+          echo "VALIDACIÓN REAL P1.1 CONTRA POSTGRESQL 16 EXITOSA" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Limpiar servicios y datos temporales
+        if: always()
+        run: |
+          docker compose down -v --remove-orphans || true
+          rm -f .env

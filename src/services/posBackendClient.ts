@@ -1,4 +1,4 @@
-import { ConsolidatedReportsData, mapConsolidatedReportsPayload, mapRemoteAuditLog } from '../utils/reportMappers';
+import { ConsolidatedReportsData, mapConsolidatedReportsPayload, mapRemoteAuditLog, mapRemoteCashMovementFromAudit, mapRemoteCashSession, mapRemoteSale } from '../utils/reportMappers';
 import {
   AuditLog,
   CashMovement,
@@ -166,6 +166,142 @@ export async function backendPullProducts(updatedSince?: string): Promise<{
   return {
     server_time: data.server_time,
     products: data.products.map(mapBackendProductToLocal),
+  };
+}
+
+export interface BackendCustomerRow {
+  id: string;
+  nombre: string;
+  dni_cuit: string | null;
+  telefono: string | null;
+  email: string | null;
+  direccion: string | null;
+  limite_credito: number | string | null;
+  saldo_actual: number | string | null;
+  notas: string | null;
+  activo: boolean;
+  version?: number;
+  creado_en: string;
+  actualizado_en: string;
+}
+
+export function mapBackendCustomerToLocal(row: BackendCustomerRow): Customer {
+  return {
+    id: row.id,
+    name: row.nombre,
+    dni_cuit: row.dni_cuit || '',
+    phone: row.telefono || '',
+    email: row.email || '',
+    address: row.direccion || '',
+    credit_limit: Number(row.limite_credito) || 0,
+    balance: Number(row.saldo_actual) || 0,
+    notes: row.notas || '',
+    active: Boolean(row.activo),
+    version: row.version || 1,
+    created_at: row.creado_en,
+    updated_at: row.actualizado_en,
+  };
+}
+
+export async function backendPullCustomers(updatedSince?: string): Promise<{
+  server_time: string;
+  customers: Customer[];
+}> {
+  const qs = updatedSince ? `?updated_since=${encodeURIComponent(updatedSince)}` : '';
+  const data = await apiFetch<{ server_time: string; customers: BackendCustomerRow[] }>(
+    `/api/clientes/sync${qs}`
+  );
+  return {
+    server_time: data.server_time,
+    customers: (data.customers || []).map(mapBackendCustomerToLocal),
+  };
+}
+
+export interface BackendSupplierRow {
+  id: string;
+  nombre: string;
+  cuit: string | null;
+  telefono: string | null;
+  email: string | null;
+  direccion: string | null;
+  saldo_actual: number | string | null;
+  notas: string | null;
+  activo: boolean;
+  version?: number;
+  creado_en: string;
+  actualizado_en: string;
+}
+
+export function mapBackendSupplierToLocal(row: BackendSupplierRow): Supplier {
+  return {
+    id: row.id,
+    name: row.nombre,
+    cuit: row.cuit || '',
+    phone: row.telefono || '',
+    email: row.email || '',
+    address: row.direccion || '',
+    balance: Number(row.saldo_actual) || 0,
+    notes: row.notas || '',
+    active: Boolean(row.activo),
+    version: row.version || 1,
+    created_at: row.creado_en,
+    updated_at: row.actualizado_en,
+  };
+}
+
+export async function backendPullSuppliers(updatedSince?: string): Promise<{
+  server_time: string;
+  suppliers: Supplier[];
+}> {
+  const qs = updatedSince ? `?updated_since=${encodeURIComponent(updatedSince)}` : '';
+  const data = await apiFetch<{ server_time: string; suppliers: BackendSupplierRow[] }>(
+    `/api/proveedores/sync${qs}`
+  );
+  return {
+    server_time: data.server_time,
+    suppliers: (data.suppliers || []).map(mapBackendSupplierToLocal),
+  };
+}
+
+export async function backendPullSales(updatedSince?: string): Promise<{
+  server_time: string;
+  sales: Sale[];
+}> {
+  const qs = updatedSince ? `?updated_since=${encodeURIComponent(updatedSince)}` : '';
+  const data = await apiFetch<{ server_time: string; sales: Record<string, unknown>[] }>(
+    `/api/ventas/sync${qs}`
+  );
+  return {
+    server_time: data.server_time,
+    sales: (data.sales || []).map(mapRemoteSale),
+  };
+}
+
+export async function backendPullCashSessions(updatedSince?: string): Promise<{
+  server_time: string;
+  cash_sessions: CashSession[];
+}> {
+  const qs = updatedSince ? `?updated_since=${encodeURIComponent(updatedSince)}` : '';
+  const data = await apiFetch<{ server_time: string; cash_sessions: Record<string, unknown>[] }>(
+    `/api/caja/sesiones/sync${qs}`
+  );
+  return {
+    server_time: data.server_time,
+    cash_sessions: (data.cash_sessions || []).map(mapRemoteCashSession),
+  };
+}
+
+export async function backendPullCashMovements(updatedSince?: string): Promise<{
+  server_time: string;
+  cash_movements: CashMovement[];
+}> {
+  const qs = updatedSince ? `?updated_since=${encodeURIComponent(updatedSince)}` : '';
+  const data = await apiFetch<{ server_time: string; cash_movements: Record<string, unknown>[] }>(
+    `/api/caja/movimientos/sync${qs}`
+  );
+  return {
+    server_time: data.server_time,
+    cash_movements: (data.cash_movements || []).map(mapRemoteCashMovementFromAudit),
   };
 }
 

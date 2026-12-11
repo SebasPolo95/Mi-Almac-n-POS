@@ -20,7 +20,12 @@ import { isSupabaseConfigured, supabase } from '../services/supabaseClient';
 import {
   BackendHttpError,
   backendGetStoreSettings,
+  backendPullCashMovements,
+  backendPullCashSessions,
+  backendPullCustomers,
   backendPullProducts,
+  backendPullSales,
+  backendPullSuppliers,
   backendSendCajaHeartbeat,
   backendSyncAuditLog,
   backendSyncCashMovement,
@@ -39,8 +44,25 @@ import {
   getBackendToken,
   isSelfHostedBackendConfigured,
 } from '../services/posBackendClient';
-import { mergeRemoteProductWithLocal } from './syncMerge';
+import {
+  mergeRemoteCashMovementWithLocal,
+  mergeRemoteCashSessionWithLocal,
+  mergeRemoteCustomerWithLocal,
+  mergeRemoteProductWithLocal,
+  mergeRemoteSaleWithLocal,
+  mergeRemoteSupplierWithLocal,
+} from './syncMerge';
 import { getDeviceId } from '../utils/format';
+
+export interface IncrementalPullResult {
+  pulledProducts: number;
+  pulledCustomers: number;
+  pulledSuppliers: number;
+  pulledSales: number;
+  pulledCashSessions: number;
+  pulledCashMovements: number;
+  errors: string[];
+}
 
 export interface SyncRunResult {
   processed: number;
@@ -49,7 +71,19 @@ export interface SyncRunResult {
   failed: number;
   recovered: number;
   pulledProducts: number;
+  pulledCustomers: number;
+  pulledSuppliers: number;
+  pulledSales: number;
+  pulledCashSessions: number;
+  pulledCashMovements: number;
   message: string;
+}
+
+export function withCursorOverlap(iso?: string, overlapSeconds = 5): string | undefined {
+  if (!iso) return undefined;
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return iso;
+  return new Date(Math.max(0, ts - overlapSeconds * 1000)).toISOString();
 }
 
 async function setSyncMeta(key: string, value: string): Promise<void> {
@@ -187,17 +221,16 @@ export async function pullCatalogIncremental(forceFull = false): Promise<number>
   const useSupabase = !useSelfHosted && isSupabaseConfigured && Boolean(supabase);
   if (!useSelfHosted && !useSupabase) return 0;
 
-  const [meta, queue, localProducts] = await Promise.all([
-    getSyncMetaMap(),
-    idbGetAll<SyncQueueItem>('sync_queue'),
-    idbGetAll<Product>('products'),
-  ]);
-
-  const localMap = new Map(localProducts.map((p) => [p.id, p]));
-  const updatedSince = forceFull ? undefined : meta.last_catalog_sync_at;
+  const meta = await getSyncMetaMap();
+  const updatedSince = forceFull ? undefined : withCursorOverlap(meta.last_catalog_sync_at, 5);
 
   if (useSelfHosted) {
     const { server_time, products } = await backendPullProducts(updatedSince);
+    const [queue, localProducts] = await Promise.all([
+      idbGetAll<SyncQueueItem>('sync_queue'),
+      idbGetAll<Product>('products'),
+    ]);
+    const localMap = new Map(localProducts.map((p) => [p.id, p]));
     for (const remote of products) {
       const merged = mergeRemoteProductWithLocal(remote, localMap.get(remote.id), queue);
       await idbPut('products', merged);
@@ -213,6 +246,11 @@ export async function pullCatalogIncremental(forceFull = false): Promise<number>
     }
     const { data, error } = await query;
     if (error || !data) return 0;
+    const [queue, localProducts] = await Promise.all([
+      idbGetAll<SyncQueueItem>('sync_queue'),
+      idbGetAll<Product>('products'),
+    ]);
+    const localMap = new Map(localProducts.map((p) => [p.id, p]));
     for (const row of data) {
       const remote = row as Product;
       const merged = mergeRemoteProductWithLocal(remote, localMap.get(remote.id), queue);
@@ -223,6 +261,141 @@ export async function pullCatalogIncremental(forceFull = false): Promise<number>
   }
 
   return 0;
+}
+
+export async function pullIncrementalMultiTerminal(forceFull = false): Promise<IncrementalPullResult> {
+  const result: IncrementalPullResult = {
+    pulledProducts: 0,
+    pulledCustomers: 0,
+    pulledSuppliers: 0,
+    pulledSales: 0,
+    pulledCashSessions: 0,
+    pulledCashMovements: 0,
+    errors: [],
+  };
+
+  if (!navigator.onLine) return result;
+
+  const useSelfHosted = isSelfHostedBackendConfigured && Boolean(getBackendToken());
+  const useSupabase = !useSelfHosted && isSupabaseConfigured && Boolean(supabase);
+  if (!useSelfHosted && !useSupabase) return result;
+
+  try {
+    result.pulledProducts = await pullCatalogIncremental(forceFull);
+  } catch (err) {
+    if (!(err instanceof BackendHttpError && err.status === 403)) {
+      result.errors.push(err instanceof Error ? err.message : 'Error al descargar productos');
+    }
+  }
+
+  if (!useSelfHosted) return result;
+
+  const meta = await getSyncMetaMap();
+
+  try {
+    const updatedSince = forceFull ? undefined : withCursorOverlap(meta.last_customers_sync_at, 5);
+    const { server_time, customers } = await backendPullCustomers(updatedSince);
+    const [queue, localCustomers, localSales] = await Promise.all([
+      idbGetAll<SyncQueueItem>('sync_queue'),
+      idbGetAll<Customer>('customers'),
+      idbGetAll<Sale>('sales'),
+    ]);
+    const localMap = new Map(localCustomers.map((c) => [c.id, c]));
+    for (const remote of customers) {
+      const merged = mergeRemoteCustomerWithLocal(remote, localMap.get(remote.id), queue, localSales);
+      await idbPut('customers', merged);
+    }
+    await setSyncMeta('last_customers_sync_at', server_time);
+    result.pulledCustomers = customers.length;
+  } catch (err) {
+    if (!(err instanceof BackendHttpError && err.status === 403)) {
+      result.errors.push(err instanceof Error ? err.message : 'Error al descargar clientes');
+    }
+  }
+
+  try {
+    const updatedSince = forceFull ? undefined : withCursorOverlap(meta.last_suppliers_sync_at, 5);
+    const { server_time, suppliers } = await backendPullSuppliers(updatedSince);
+    const [queue, localSuppliers] = await Promise.all([
+      idbGetAll<SyncQueueItem>('sync_queue'),
+      idbGetAll<Supplier>('suppliers'),
+    ]);
+    const localMap = new Map(localSuppliers.map((s) => [s.id, s]));
+    for (const remote of suppliers) {
+      const merged = mergeRemoteSupplierWithLocal(remote, localMap.get(remote.id), queue);
+      await idbPut('suppliers', merged);
+    }
+    await setSyncMeta('last_suppliers_sync_at', server_time);
+    result.pulledSuppliers = suppliers.length;
+  } catch (err) {
+    if (!(err instanceof BackendHttpError && err.status === 403)) {
+      result.errors.push(err instanceof Error ? err.message : 'Error al descargar proveedores');
+    }
+  }
+
+  try {
+    const updatedSince = forceFull ? undefined : withCursorOverlap(meta.last_sales_sync_at, 5);
+    const { server_time, sales } = await backendPullSales(updatedSince);
+    const [queue, localSales] = await Promise.all([
+      idbGetAll<SyncQueueItem>('sync_queue'),
+      idbGetAll<Sale>('sales'),
+    ]);
+    const localMap = new Map(localSales.map((s) => [s.id, s]));
+    for (const remote of sales) {
+      const merged = mergeRemoteSaleWithLocal(remote, localMap.get(remote.id), queue);
+      await idbPut('sales', merged);
+    }
+    await setSyncMeta('last_sales_sync_at', server_time);
+    result.pulledSales = sales.length;
+  } catch (err) {
+    if (!(err instanceof BackendHttpError && err.status === 403)) {
+      result.errors.push(err instanceof Error ? err.message : 'Error al descargar ventas');
+    }
+  }
+
+  try {
+    const updatedSince = forceFull ? undefined : withCursorOverlap(meta.last_cash_sessions_sync_at, 5);
+    const { server_time, cash_sessions } = await backendPullCashSessions(updatedSince);
+    const [queue, localSessions] = await Promise.all([
+      idbGetAll<SyncQueueItem>('sync_queue'),
+      idbGetAll<CashSession>('cash_sessions'),
+    ]);
+    const localMap = new Map(localSessions.map((cs) => [cs.id, cs]));
+    for (const remote of cash_sessions) {
+      const merged = mergeRemoteCashSessionWithLocal(remote, localMap.get(remote.id), queue);
+      await idbPut('cash_sessions', merged);
+    }
+    await setSyncMeta('last_cash_sessions_sync_at', server_time);
+    result.pulledCashSessions = cash_sessions.length;
+  } catch (err) {
+    if (!(err instanceof BackendHttpError && err.status === 403)) {
+      result.errors.push(err instanceof Error ? err.message : 'Error al descargar sesiones de caja');
+    }
+  }
+
+  try {
+    const updatedSince = forceFull ? undefined : withCursorOverlap(meta.last_cash_movements_sync_at, 5);
+    const { server_time, cash_movements } = await backendPullCashMovements(updatedSince);
+    const [queue, localCashMovements] = await Promise.all([
+      idbGetAll<SyncQueueItem>('sync_queue'),
+      idbGetAll<CashMovement>('cash_movements'),
+    ]);
+    const localById = new Map(localCashMovements.map((m) => [m.id, m]));
+    const localByTx = new Map(localCashMovements.map((m) => [m.client_tx_id, m]));
+    for (const remote of cash_movements) {
+      const existingLocal = localById.get(remote.id) || localByTx.get(remote.client_tx_id);
+      const merged = mergeRemoteCashMovementWithLocal(remote, existingLocal, queue);
+      await idbPut('cash_movements', merged);
+    }
+    await setSyncMeta('last_cash_movements_sync_at', server_time);
+    result.pulledCashMovements = cash_movements.length;
+  } catch (err) {
+    if (!(err instanceof BackendHttpError && err.status === 403)) {
+      result.errors.push(err instanceof Error ? err.message : 'Error al descargar movimientos de caja');
+    }
+  }
+
+  return result;
 }
 
 export async function runSyncQueue(options?: { forceFullPull?: boolean }): Promise<SyncRunResult> {
@@ -236,6 +409,11 @@ export async function runSyncQueue(options?: { forceFullPull?: boolean }): Promi
       failed: 0,
       recovered,
       pulledProducts: 0,
+      pulledCustomers: 0,
+      pulledSuppliers: 0,
+      pulledSales: 0,
+      pulledCashSessions: 0,
+      pulledCashMovements: 0,
       message: 'Sin conexión a internet. Las operaciones quedan resguardadas en IndexedDB.',
     };
   }
@@ -251,6 +429,11 @@ export async function runSyncQueue(options?: { forceFullPull?: boolean }): Promi
       failed: 0,
       recovered,
       pulledProducts: 0,
+      pulledCustomers: 0,
+      pulledSuppliers: 0,
+      pulledSales: 0,
+      pulledCashSessions: 0,
+      pulledCashMovements: 0,
       message: 'Modo local activo (sin servidor remoto conectado).',
     };
   }
@@ -610,9 +793,17 @@ export async function runSyncQueue(options?: { forceFullPull?: boolean }): Promi
     }
   }
 
-  let pulledProducts = 0;
+  let pullResult: IncrementalPullResult = {
+    pulledProducts: 0,
+    pulledCustomers: 0,
+    pulledSuppliers: 0,
+    pulledSales: 0,
+    pulledCashSessions: 0,
+    pulledCashMovements: 0,
+    errors: [],
+  };
   try {
-    pulledProducts = await pullCatalogIncremental(Boolean(options?.forceFullPull));
+    pullResult = await pullIncrementalMultiTerminal(Boolean(options?.forceFullPull));
     if (useSelfHosted) {
       const remainingQueue = await idbGetAll<SyncQueueItem>('sync_queue');
       const hasPendingSettings = remainingQueue.some((q) => q.entity_type === 'store_settings');
@@ -656,11 +847,25 @@ export async function runSyncQueue(options?: { forceFullPull?: boolean }): Promi
       }
     }
     await setSyncMeta('last_sync_at', new Date().toISOString());
-    await setSyncMeta('last_sync_error', failed > 0 ? `${failed} operación(es) con error.` : '');
+    const syncErrorMsg =
+      failed > 0
+        ? `${failed} operación(es) con error.`
+        : pullResult.errors.length > 0
+          ? pullResult.errors[0]
+          : '';
+    await setSyncMeta('last_sync_error', syncErrorMsg);
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Error al descargar catálogo';
+    const msg = err instanceof Error ? err.message : 'Error al descargar datos remotos';
     await setSyncMeta('last_sync_error', msg);
   }
+
+  const totalPulled =
+    pullResult.pulledProducts +
+    pullResult.pulledCustomers +
+    pullResult.pulledSuppliers +
+    pullResult.pulledSales +
+    pullResult.pulledCashSessions +
+    pullResult.pulledCashMovements;
 
   return {
     processed: pending.length,
@@ -668,11 +873,18 @@ export async function runSyncQueue(options?: { forceFullPull?: boolean }): Promi
     conflicts,
     failed,
     recovered,
-    pulledProducts,
+    pulledProducts: pullResult.pulledProducts,
+    pulledCustomers: pullResult.pulledCustomers,
+    pulledSuppliers: pullResult.pulledSuppliers,
+    pulledSales: pullResult.pulledSales,
+    pulledCashSessions: pullResult.pulledCashSessions,
+    pulledCashMovements: pullResult.pulledCashMovements,
     message:
       pending.length === 0
-        ? pulledProducts > 0
-          ? `Catálogo actualizado (${pulledProducts} productos).`
+        ? totalPulled > 0
+          ? pullResult.pulledProducts > 0 && totalPulled === pullResult.pulledProducts
+            ? `Catálogo actualizado (${pullResult.pulledProducts} productos).`
+            : `Sincronización incremental: ${pullResult.pulledProducts} prod., ${pullResult.pulledCustomers} cli., ${pullResult.pulledSuppliers} prov., ${pullResult.pulledSales} vtas., ${pullResult.pulledCashSessions} cajas, ${pullResult.pulledCashMovements} mov.`
           : 'Todo sincronizado.'
         : `Sincronizadas: ${succeeded}, Conflictos: ${conflicts}, Fallidas: ${failed}.`,
   };

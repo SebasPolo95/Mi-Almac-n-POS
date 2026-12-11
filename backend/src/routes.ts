@@ -434,7 +434,7 @@ router.get('/productos/sync', requireAuth, async (req, res) => {
 
   const { rows } = updatedSince
     ? await pool.query(
-        'SELECT * FROM productos WHERE actualizado_en >= $1::timestamptz ORDER BY actualizado_en ASC',
+        "SELECT * FROM productos WHERE actualizado_en >= ($1::timestamptz - interval '5 seconds') ORDER BY actualizado_en ASC",
         [updatedSince]
       )
     : await pool.query('SELECT * FROM productos ORDER BY nombre ASC');
@@ -443,6 +443,84 @@ router.get('/productos/sync', requireAuth, async (req, res) => {
     ? rows
     : rows.map((row) => ({ ...row, precio_costo: null, margen_porcentaje: null, recargo_porcentaje: null }));
   res.json({ server_time: serverTime, products: sanitized });
+});
+
+router.get('/ventas/sync', requireAuth, requireRoles('admin', 'encargado', 'cajero', 'auditor'), async (req, res) => {
+  const user = (req as Request & { user: AuthUser }).user;
+  const perms = ROLE_MATRIX[user.rol];
+  const canSeeCost = Boolean(perms?.canReadCostPrice);
+  const updatedSince = typeof req.query.updated_since === 'string' ? req.query.updated_since.trim() : '';
+
+  const { rows: timeRows } = await pool.query('SELECT now() AS server_time');
+  const serverTime = timeRows[0].server_time;
+
+  const { rows } = updatedSince
+    ? await pool.query(
+        `SELECT v.*,
+                COALESCE((SELECT json_agg(vi) FROM venta_items vi WHERE vi.venta_id = v.id), '[]'::json) AS items,
+                COALESCE((SELECT json_agg(vp) FROM venta_pagos vp WHERE vp.venta_id = v.id), '[]'::json) AS pagos
+         FROM ventas v
+         WHERE v.sincronizado_en >= ($1::timestamptz - interval '5 seconds')
+         ORDER BY v.sincronizado_en ASC`,
+        [updatedSince]
+      )
+    : await pool.query(
+        `SELECT v.*,
+                COALESCE((SELECT json_agg(vi) FROM venta_items vi WHERE vi.venta_id = v.id), '[]'::json) AS items,
+                COALESCE((SELECT json_agg(vp) FROM venta_pagos vp WHERE vp.venta_id = v.id), '[]'::json) AS pagos
+         FROM ventas v
+         ORDER BY v.creado_en_cliente DESC`
+      );
+
+  const sanitized = canSeeCost
+    ? rows
+    : rows.map((v) => ({
+        ...v,
+        costo_total: null,
+        items: Array.isArray(v.items)
+          ? v.items.map((it: Record<string, unknown>) => ({ ...it, costo_unitario: null }))
+          : [],
+      }));
+  res.json({ server_time: serverTime, sales: sanitized });
+});
+
+router.get('/caja/sesiones/sync', requireAuth, requireRoles('admin', 'encargado', 'cajero', 'auditor'), async (req, res) => {
+  const updatedSince = typeof req.query.updated_since === 'string' ? req.query.updated_since.trim() : '';
+  const { rows: timeRows } = await pool.query('SELECT now() AS server_time');
+  const serverTime = timeRows[0].server_time;
+
+  const { rows } = updatedSince
+    ? await pool.query(
+        `SELECT * FROM sesiones_caja
+         WHERE COALESCE(cerrada_en, abierta_en) >= ($1::timestamptz - interval '5 seconds')
+         ORDER BY COALESCE(cerrada_en, abierta_en) ASC`,
+        [updatedSince]
+      )
+    : await pool.query('SELECT * FROM sesiones_caja ORDER BY abierta_en DESC');
+
+  res.json({ server_time: serverTime, cash_sessions: rows });
+});
+
+router.get('/caja/movimientos/sync', requireAuth, requireRoles('admin', 'encargado', 'cajero', 'auditor'), async (req, res) => {
+  const updatedSince = typeof req.query.updated_since === 'string' ? req.query.updated_since.trim() : '';
+  const { rows: timeRows } = await pool.query('SELECT now() AS server_time');
+  const serverTime = timeRows[0].server_time;
+
+  const { rows } = updatedSince
+    ? await pool.query(
+        `SELECT * FROM auditoria
+         WHERE entidad = 'cash_movement'
+           AND creado_en >= ($1::timestamptz - interval '5 seconds')
+         ORDER BY creado_en ASC`,
+        [updatedSince]
+      )
+    : await pool.query(
+        `SELECT * FROM auditoria
+         WHERE entidad = 'cash_movement'
+         ORDER BY creado_en ASC`
+      );
+
+  res.json({ server_time: serverTime, cash_movements: rows });
 });
 
 router.post('/productos', requireAuth, requireRoles('admin', 'encargado'), async (req, res) => {
@@ -742,7 +820,7 @@ router.post('/rpc/sync_venta_anulacion', requireAuth, requireRoles('admin', 'enc
     }
 
     await client.query(
-      'UPDATE ventas SET estado = $1, motivo_anulacion = $2 WHERE id = $3::uuid',
+      'UPDATE ventas SET estado = $1, motivo_anulacion = $2, sincronizado_en = now() WHERE id = $3::uuid',
       ['voided', motivo, venta.id]
     );
 
@@ -1139,7 +1217,9 @@ router.post('/rpc/sync_devolucion_parcial', requireAuth, requireRoles('admin', '
 
     const allReturned = soldItems.every((it) => (returnedByItemId.get(it.id) || 0) >= Number(it.cantidad) - 0.0001);
     if (allReturned) {
-      await client.query(`UPDATE ventas SET estado = 'returned' WHERE id = $1::uuid`, [venta.id]);
+      await client.query(`UPDATE ventas SET estado = 'returned', sincronizado_en = now() WHERE id = $1::uuid`, [venta.id]);
+    } else {
+      await client.query(`UPDATE ventas SET sincronizado_en = now() WHERE id = $1::uuid`, [venta.id]);
     }
 
     await client.query('COMMIT');
@@ -1833,6 +1913,21 @@ router.get('/proveedores', requireAuth, async (_req, res) => {
   res.json(rows);
 });
 
+router.get('/proveedores/sync', requireAuth, requireRoles('admin', 'encargado', 'auditor'), async (req, res) => {
+  const updatedSince = typeof req.query.updated_since === 'string' ? req.query.updated_since.trim() : '';
+  const { rows: timeRows } = await pool.query('SELECT now() AS server_time');
+  const serverTime = timeRows[0].server_time;
+
+  const { rows } = updatedSince
+    ? await pool.query(
+        "SELECT * FROM proveedores WHERE actualizado_en >= ($1::timestamptz - interval '5 seconds') ORDER BY actualizado_en ASC",
+        [updatedSince]
+      )
+    : await pool.query('SELECT * FROM proveedores ORDER BY nombre ASC');
+
+  res.json({ server_time: serverTime, suppliers: rows });
+});
+
 router.post('/proveedores', requireAuth, requireRoles('admin', 'encargado'), async (req, res) => {
   const p = req.body || {};
   if (!p.nombre || !String(p.nombre).trim()) {
@@ -2132,6 +2227,21 @@ router.post('/rpc/sync_pago_proveedor', requireAuth, requireRoles('admin', 'enca
 router.get('/clientes', requireAuth, async (_req, res) => {
   const { rows } = await pool.query('SELECT * FROM clientes ORDER BY nombre ASC');
   res.json(rows);
+});
+
+router.get('/clientes/sync', requireAuth, requireRoles('admin', 'encargado', 'cajero', 'auditor'), async (req, res) => {
+  const updatedSince = typeof req.query.updated_since === 'string' ? req.query.updated_since.trim() : '';
+  const { rows: timeRows } = await pool.query('SELECT now() AS server_time');
+  const serverTime = timeRows[0].server_time;
+
+  const { rows } = updatedSince
+    ? await pool.query(
+        "SELECT * FROM clientes WHERE actualizado_en >= ($1::timestamptz - interval '5 seconds') ORDER BY actualizado_en ASC",
+        [updatedSince]
+      )
+    : await pool.query('SELECT * FROM clientes ORDER BY nombre ASC');
+
+  res.json({ server_time: serverTime, customers: rows });
 });
 
 router.post('/clientes', requireAuth, requireRoles('admin', 'encargado'), async (req, res) => {
