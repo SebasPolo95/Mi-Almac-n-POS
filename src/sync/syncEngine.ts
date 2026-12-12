@@ -398,7 +398,19 @@ export async function pullIncrementalMultiTerminal(forceFull = false): Promise<I
   return result;
 }
 
+let syncInFlightPromise: Promise<SyncRunResult> | null = null;
+
 export async function runSyncQueue(options?: { forceFullPull?: boolean }): Promise<SyncRunResult> {
+  if (syncInFlightPromise) {
+    return syncInFlightPromise;
+  }
+  syncInFlightPromise = executeSyncQueue(options).finally(() => {
+    syncInFlightPromise = null;
+  });
+  return syncInFlightPromise;
+}
+
+async function executeSyncQueue(options?: { forceFullPull?: boolean }): Promise<SyncRunResult> {
   const recovered = await recoverUnsyncedLocalRecords();
 
   if (!navigator.onLine) {

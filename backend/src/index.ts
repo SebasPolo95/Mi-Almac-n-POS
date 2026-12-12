@@ -3,12 +3,14 @@ import cors from 'cors';
 import http from 'http';
 import jwt from 'jsonwebtoken';
 import { WebSocket, WebSocketServer } from 'ws';
-import { router } from './routes.js';
+import { router, wsTicketStore } from './routes.js';
 import { AuthUser, ensureInitialAdmin, getJwtSecretForWs } from './auth.js';
 import { ensureBucket } from './storage.js';
 import { checkDatabaseHealth, pool, startRealtimeListener } from './db.js';
+import { sanitizeErrorMessage } from './backupService.js';
 
 const app = express();
+app.set('trust proxy', process.env.TRUST_PROXY ? (process.env.TRUST_PROXY === 'true' ? 1 : process.env.TRUST_PROXY) : 'loopback');
 
 const allowedOrigins = (process.env.CORS_ORIGINS || 'http://localhost:5173,http://localhost:4173,http://localhost,https://localhost,capacitor://localhost,https://sebaspolo95.github.io')
   .split(',')
@@ -53,63 +55,99 @@ app.get('/health', async (_req, res) => {
 app.use('/api', router);
 
 app.use((err: Error, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
-  const safeMessage = (err?.message || 'Error interno del servidor')
-    .replace(/postgres(?:ql)?:\/\/[^\s]+/gi, 'postgres://[REDACTED]');
-  if (safeMessage.startsWith('Origen no permitido por CORS')) {
-    res.status(403).json({ error: safeMessage });
+  if (err?.message?.startsWith('Origen no permitido por CORS')) {
+    res.status(403).json({ error: 'Origen no permitido por CORS.' });
     return;
   }
-  res.status(500).json({ error: safeMessage });
+  res.status(500).json({ error: sanitizeErrorMessage(err) });
 });
 
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: '/realtime' });
 
-type HeartbeatWebSocket = WebSocket & { isAlive?: boolean };
+type HeartbeatWebSocket = WebSocket & {
+  isAlive?: boolean;
+  authContext?: { userId: string; jti?: string; tokenVersion?: number };
+};
+
+async function verifyWsSessionActive(ctx: { userId: string; jti?: string; tokenVersion?: number }): Promise<boolean> {
+  if (ctx.jti) {
+    const { rows: revRows } = await pool.query('SELECT 1 FROM revoked_tokens WHERE jti = $1', [ctx.jti]);
+    if (revRows.length > 0) return false;
+  }
+  const { rows: userRows } = await pool.query(
+    'SELECT activo, token_version FROM perfiles_usuario WHERE id = $1',
+    [ctx.userId]
+  );
+  if (
+    userRows.length === 0 ||
+    !userRows[0].activo ||
+    (ctx.tokenVersion !== undefined && Number(userRows[0].token_version) !== Number(ctx.tokenVersion))
+  ) {
+    return false;
+  }
+  return true;
+}
 
 wss.on('connection', async (ws: HeartbeatWebSocket, req) => {
   try {
     const reqUrl = new URL(req.url || '/', 'http://localhost');
-    const token = reqUrl.searchParams.get('token') || '';
-    if (!token) {
-      ws.close(4001, 'Token requerido');
-      return;
-    }
-    const decoded = jwt.verify(token, getJwtSecretForWs()) as AuthUser;
-    if (decoded.jti) {
-      const { rows: revRows } = await pool.query('SELECT 1 FROM revoked_tokens WHERE jti = $1', [decoded.jti]);
-      if (revRows.length > 0) {
-        ws.close(4003, 'Sesión revocada');
+    const ticket = reqUrl.searchParams.get('ticket') || '';
+    const authHeader = req.headers.authorization || '';
+    let authCtx: { userId: string; jti?: string; tokenVersion?: number } | null = null;
+
+    if (ticket) {
+      const consumed = wsTicketStore.consume(ticket);
+      if (!consumed) {
+        ws.close(4003, 'Ticket WebSocket inválido o expirado');
         return;
       }
-    }
-    const { rows: userRows } = await pool.query(
-      'SELECT activo, token_version FROM perfiles_usuario WHERE id = $1',
-      [decoded.id]
-    );
-    if (
-      userRows.length === 0 ||
-      !userRows[0].activo ||
-      (decoded.token_version !== undefined && userRows[0].token_version !== decoded.token_version)
-    ) {
-      ws.close(4003, 'Sesión inválida o usuario desactivado');
+      authCtx = {
+        userId: consumed.userId,
+        jti: consumed.jti,
+        tokenVersion: consumed.tokenVersion,
+      };
+    } else if (authHeader.startsWith('Bearer ')) {
+      const decoded = jwt.verify(authHeader.slice(7), getJwtSecretForWs()) as AuthUser;
+      authCtx = {
+        userId: decoded.id,
+        jti: decoded.jti,
+        tokenVersion: decoded.token_version,
+      };
+    } else {
+      ws.close(4001, 'Ticket WebSocket requerido');
       return;
     }
+
+    const active = await verifyWsSessionActive(authCtx);
+    if (!active) {
+      ws.close(4003, 'Sesión revocada o usuario desactivado');
+      return;
+    }
+
+    ws.authContext = authCtx;
     ws.isAlive = true;
     ws.on('pong', () => {
       ws.isAlive = true;
     });
   } catch {
-    ws.close(4003, 'Token inválido');
+    ws.close(4003, 'Autenticación WebSocket inválida');
   }
 });
 
-const wsHeartbeatTimer = setInterval(() => {
+const wsHeartbeatTimer = setInterval(async () => {
   for (const client of wss.clients) {
     const hbClient = client as HeartbeatWebSocket;
     if (hbClient.isAlive === false) {
       hbClient.terminate();
       continue;
+    }
+    if (hbClient.authContext) {
+      const stillValid = await verifyWsSessionActive(hbClient.authContext).catch(() => false);
+      if (!stillValid) {
+        hbClient.close(4003, 'Sesión revocada o expirada');
+        continue;
+      }
     }
     hbClient.isAlive = false;
     hbClient.ping();

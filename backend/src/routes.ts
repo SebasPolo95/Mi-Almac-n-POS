@@ -35,24 +35,38 @@ import {
   isPinInUseByAnotherUser,
   withPinUniquenessTransaction,
 } from './pinAuthService.js';
+import {
+  asyncHandler,
+  TtlRateLimiter,
+  validateCashMovementPayload,
+  validateClientAuditPayload,
+  validateInventoryMovementPayload,
+  validatePurchasePayload,
+  validateSalePayload,
+  WsTicketStore,
+} from './securityHelpers.js';
 
 export const router = Router();
+export const wsTicketStore = new WsTicketStore({ defaultTtlMs: 30_000, maxTickets: 2000 });
 
 const BACKUP_DIR = DEFAULT_BACKUP_DIR;
 
-// Rate limiter en memoria para endpoints críticos de autenticación
-const rateAttempts = new Map<string, { count: number; lockedUntil: number }>();
+// Rate limiter con TTL y límite de entradas para endpoints críticos de autenticación
 const MAX_AUTH_ATTEMPTS = 5;
 const LOCK_WINDOW_MS = 5 * 60 * 1000;
+export const authRateLimiter = new TtlRateLimiter({
+  maxAttempts: MAX_AUTH_ATTEMPTS,
+  lockWindowMs: LOCK_WINDOW_MS,
+  ttlMs: 15 * 60 * 1000,
+  maxEntries: 5000,
+});
 
 function authRateLimit(req: Request, res: Response, next: NextFunction): void {
-  const key = `${req.ip || 'unknown'}:${req.path}`;
-  const now = Date.now();
-  const entry = rateAttempts.get(key);
-  if (entry && entry.lockedUntil > now) {
-    const mins = Math.ceil((entry.lockedUntil - now) / 60000);
+  const key = `${req.ip || req.socket?.remoteAddress || 'unknown'}:${req.path}`;
+  const check = authRateLimiter.check(key);
+  if (!check.allowed) {
     res.status(429).json({
-      error: `Demasiados intentos fallidos. Intentá nuevamente en ${mins} minuto(s).`,
+      error: `Demasiados intentos fallidos. Intentá nuevamente en ${check.retryAfterMinutes} minuto(s).`,
     });
     return;
   }
@@ -60,18 +74,13 @@ function authRateLimit(req: Request, res: Response, next: NextFunction): void {
 }
 
 function recordAuthFailure(req: Request): void {
-  const key = `${req.ip || 'unknown'}:${req.path}`;
-  const now = Date.now();
-  const current = rateAttempts.get(key);
-  const nextCount = current && current.lockedUntil <= now ? 1 : (current?.count || 0) + 1;
-  rateAttempts.set(key, {
-    count: nextCount,
-    lockedUntil: nextCount >= MAX_AUTH_ATTEMPTS ? now + LOCK_WINDOW_MS : 0,
-  });
+  const key = `${req.ip || req.socket?.remoteAddress || 'unknown'}:${req.path}`;
+  authRateLimiter.recordFailure(key);
 }
 
 function clearAuthFailures(req: Request): void {
-  rateAttempts.delete(`${req.ip || 'unknown'}:${req.path}`);
+  const key = `${req.ip || req.socket?.remoteAddress || 'unknown'}:${req.path}`;
+  authRateLimiter.clear(key);
 }
 
 const VALID_ROLES: PosRole[] = ['admin', 'encargado', 'cajero', 'repositor', 'auditor'];
@@ -175,7 +184,7 @@ const ROLE_MATRIX: Record<PosRole, {
 };
 
 // 1. SETUP INICIAL SEGURO (Solo permitido cuando no existe ningún usuario)
-router.post('/auth/setup', authRateLimit, async (req, res) => {
+router.post('/auth/setup', authRateLimit, asyncHandler(async (req, res) => {
   const { nombre_completo, email, password, pin } = req.body || {};
   if (!nombre_completo || !email || !password || String(password).length < 8) {
     res.status(400).json({ error: 'Nombre, email válido y contraseña (mín. 8 caracteres) son obligatorios.' });
@@ -239,27 +248,75 @@ router.post('/auth/setup', authRateLimit, async (req, res) => {
   );
 
   res.status(txResult.status).json(txResult.body);
-});
+}));
 
 // 2. AUTENTICACIÓN (Email/Password, PIN con bloqueo, Refresh y Logout)
-router.post('/auth/login', authRateLimit, async (req, res) => {
+router.post('/auth/login', authRateLimit, asyncHandler(async (req, res) => {
   const { email, password } = req.body || {};
   if (!email || !password) {
     res.status(400).json({ error: 'Email y contraseña requeridos.' });
     return;
   }
 
+  const cleanEmail = String(email).trim().toLowerCase();
   const { rows } = await pool.query(
     'SELECT * FROM perfiles_usuario WHERE email = $1 AND activo = true',
-    [String(email).trim().toLowerCase()]
+    [cleanEmail]
   );
   const user = rows[0];
+
+  if (user && user.login_locked_until && new Date(user.login_locked_until).getTime() > Date.now()) {
+    const mins = Math.max(1, Math.ceil((new Date(user.login_locked_until).getTime() - Date.now()) / 60000));
+    recordAuthFailure(req);
+    res.status(423).json({ error: `Cuenta bloqueada temporalmente por intentos fallidos. Reintentá en ${mins} minuto(s).` });
+    return;
+  }
+
   if (!user || !(await verifySecretAsync(String(password), user.password_hash))) {
     recordAuthFailure(req);
+    if (user) {
+      const { rows: failRows } = await pool.query(
+        `UPDATE perfiles_usuario
+         SET failed_login_attempts = CASE
+               WHEN login_locked_until IS NOT NULL AND login_locked_until <= now() THEN 1
+               ELSE failed_login_attempts + 1
+             END,
+             login_locked_until = CASE
+               WHEN (CASE WHEN login_locked_until IS NOT NULL AND login_locked_until <= now() THEN 1 ELSE failed_login_attempts + 1 END) >= $1
+               THEN now() + ($2::bigint * interval '1 millisecond')
+               ELSE NULL
+             END,
+             actualizado_en = now()
+         WHERE id = $3
+         RETURNING failed_login_attempts, login_locked_until`,
+        [MAX_AUTH_ATTEMPTS, LOCK_WINDOW_MS, user.id]
+      );
+      const updatedLock = failRows[0]?.login_locked_until;
+      if (updatedLock && new Date(updatedLock).getTime() > Date.now()) {
+        res.status(423).json({ error: 'Demasiados intentos fallidos. Cuenta bloqueada temporalmente.' });
+        return;
+      }
+    }
     res.status(401).json({ error: 'Credenciales inválidas' });
     return;
   }
 
+  // Reinicio atómico solo si la cuenta no fue bloqueada concurrentemente
+  const { rows: unlockRows } = await pool.query(
+    `UPDATE perfiles_usuario
+     SET failed_login_attempts = 0,
+         login_locked_until = NULL,
+         actualizado_en = now()
+     WHERE id = $1
+       AND (login_locked_until IS NULL OR login_locked_until <= now())
+     RETURNING id`,
+    [user.id]
+  );
+  if (unlockRows.length === 0) {
+    recordAuthFailure(req);
+    res.status(423).json({ error: 'Cuenta bloqueada temporalmente por intentos fallidos.' });
+    return;
+  }
   clearAuthFailures(req);
   const authUser: AuthUser = {
     id: user.id,
@@ -269,9 +326,9 @@ router.post('/auth/login', authRateLimit, async (req, res) => {
     token_version: user.token_version,
   };
   res.json({ token: signToken(authUser), user: authUser });
-});
+}));
 
-router.post('/auth/pin', authRateLimit, async (req, res) => {
+router.post('/auth/pin', authRateLimit, asyncHandler(async (req, res) => {
   const { pin, email, user_id } = req.body || {};
   const result = await authenticateUserByPin(
     {
@@ -293,29 +350,57 @@ router.post('/auth/pin', authRateLimit, async (req, res) => {
 
   clearAuthFailures(req);
   res.json({ token: signToken(result.user), user: result.user });
-});
+}));
 
-router.post('/auth/refresh', requireAuth, async (req, res) => {
+router.post('/auth/refresh', requireAuth, asyncHandler(async (req, res) => {
   const user = (req as Request & { user: AuthUser }).user;
+  const { rows } = await pool.query(
+    'SELECT id, nombre_completo, email, rol, token_version, activo FROM perfiles_usuario WHERE id = $1',
+    [user.id]
+  );
+  const dbUser = rows[0];
+  if (
+    !dbUser ||
+    !dbUser.activo ||
+    (user.token_version !== undefined && Number(dbUser.token_version) !== Number(user.token_version))
+  ) {
+    res.status(401).json({ error: 'Sesión inválida o usuario desactivado' });
+    return;
+  }
+
+  if (user.jti) {
+    await revokeToken(user.jti);
+  }
+
   const newToken = signToken({
-    id: user.id,
-    nombre_completo: user.nombre_completo,
-    email: user.email,
-    rol: user.rol,
-    token_version: user.token_version,
+    id: dbUser.id,
+    nombre_completo: dbUser.nombre_completo,
+    email: dbUser.email,
+    rol: dbUser.rol,
+    token_version: dbUser.token_version,
   });
   res.json({ token: newToken });
-});
+}));
 
-router.post('/auth/logout', requireAuth, async (req, res) => {
+router.post('/auth/ws-ticket', requireAuth, asyncHandler(async (req, res) => {
+  const user = (req as Request & { user: AuthUser }).user;
+  const ticket = wsTicketStore.issue({
+    userId: user.id,
+    jti: user.jti,
+    tokenVersion: user.token_version,
+  });
+  res.json({ ticket, expires_in_ms: 30000 });
+}));
+
+router.post('/auth/logout', requireAuth, asyncHandler(async (req, res) => {
   const user = (req as Request & { user: AuthUser }).user;
   if (user.jti) {
     await revokeToken(user.jti);
   }
   res.json({ status: 'logged_out' });
-});
+}));
 
-router.post('/auth/change-pin', requireAuth, async (req, res) => {
+router.post('/auth/change-pin', requireAuth, asyncHandler(async (req, res) => {
   const authUser = (req as Request & { user: AuthUser }).user;
   const { current_pin, current_password, new_pin } = req.body || {};
   const pinCheck = validatePinFormat(new_pin);
@@ -395,9 +480,9 @@ router.post('/auth/change-pin', requireAuth, async (req, res) => {
   );
 
   res.status(txResult.status).json(txResult.body);
-});
+}));
 
-router.post('/auth/change-password', requireAuth, async (req, res) => {
+router.post('/auth/change-password', requireAuth, asyncHandler(async (req, res) => {
   const authUser = (req as Request & { user: AuthUser }).user;
   const { current_password, new_password } = req.body || {};
   if (!current_password) {
@@ -456,10 +541,10 @@ router.post('/auth/change-password', requireAuth, async (req, res) => {
     .catch(() => {});
 
   res.json({ status: 'ok', token: nextToken });
-});
+}));
 
 // 3. PRODUCTOS (Oculta precio_costo automáticamente si el rol no tiene canReadCostPrice)
-router.get('/productos', requireAuth, async (req, res) => {
+router.get('/productos', requireAuth, asyncHandler(async (req, res) => {
   const user = (req as Request & { user: AuthUser }).user;
   const perms = ROLE_MATRIX[user.rol];
   const canSeeCost = Boolean(perms?.canReadCostPrice);
@@ -468,9 +553,9 @@ router.get('/productos', requireAuth, async (req, res) => {
     ? rows
     : rows.map((row) => ({ ...row, precio_costo: null, margen_porcentaje: null, recargo_porcentaje: null }));
   res.json(sanitized);
-});
+}));
 
-router.get('/productos/sync', requireAuth, async (req, res) => {
+router.get('/productos/sync', requireAuth, asyncHandler(async (req, res) => {
   const user = (req as Request & { user: AuthUser }).user;
   const perms = ROLE_MATRIX[user.rol];
   const canSeeCost = Boolean(perms?.canReadCostPrice);
@@ -490,9 +575,9 @@ router.get('/productos/sync', requireAuth, async (req, res) => {
     ? rows
     : rows.map((row) => ({ ...row, precio_costo: null, margen_porcentaje: null, recargo_porcentaje: null }));
   res.json({ server_time: serverTime, products: sanitized });
-});
+}));
 
-router.get('/ventas/sync', requireAuth, requireRoles('admin', 'encargado', 'cajero', 'auditor'), async (req, res) => {
+router.get('/ventas/sync', requireAuth, requireRoles('admin', 'encargado', 'cajero', 'auditor'), asyncHandler(async (req, res) => {
   const user = (req as Request & { user: AuthUser }).user;
   const perms = ROLE_MATRIX[user.rol];
   const canSeeCost = Boolean(perms?.canReadCostPrice);
@@ -529,9 +614,9 @@ router.get('/ventas/sync', requireAuth, requireRoles('admin', 'encargado', 'caje
           : [],
       }));
   res.json({ server_time: serverTime, sales: sanitized });
-});
+}));
 
-router.get('/caja/sesiones/sync', requireAuth, requireRoles('admin', 'encargado', 'cajero', 'auditor'), async (req, res) => {
+router.get('/caja/sesiones/sync', requireAuth, requireRoles('admin', 'encargado', 'cajero', 'auditor'), asyncHandler(async (req, res) => {
   const updatedSince = typeof req.query.updated_since === 'string' ? req.query.updated_since.trim() : '';
   const { rows: timeRows } = await pool.query('SELECT now() AS server_time');
   const serverTime = timeRows[0].server_time;
@@ -546,9 +631,9 @@ router.get('/caja/sesiones/sync', requireAuth, requireRoles('admin', 'encargado'
     : await pool.query('SELECT * FROM sesiones_caja ORDER BY abierta_en DESC');
 
   res.json({ server_time: serverTime, cash_sessions: rows });
-});
+}));
 
-router.get('/caja/movimientos/sync', requireAuth, requireRoles('admin', 'encargado', 'cajero', 'auditor'), async (req, res) => {
+router.get('/caja/movimientos/sync', requireAuth, requireRoles('admin', 'encargado', 'cajero', 'auditor'), asyncHandler(async (req, res) => {
   const updatedSince = typeof req.query.updated_since === 'string' ? req.query.updated_since.trim() : '';
   const { rows: timeRows } = await pool.query('SELECT now() AS server_time');
   const serverTime = timeRows[0].server_time;
@@ -568,23 +653,37 @@ router.get('/caja/movimientos/sync', requireAuth, requireRoles('admin', 'encarga
       );
 
   res.json({ server_time: serverTime, cash_movements: rows });
-});
+}));
 
-router.post('/productos', requireAuth, requireRoles('admin', 'encargado'), async (req, res) => {
+router.post('/productos', requireAuth, requireRoles('admin', 'encargado'), asyncHandler(async (req, res) => {
   const p = req.body || {};
-  if (!p.nombre || Number(p.precio_venta) < 0 || Number(p.precio_costo) < 0) {
+  const salePrice = Number(p.precio_venta);
+  const costPrice = Number(p.precio_costo);
+  if (!p.nombre || !String(p.nombre).trim() || !Number.isFinite(salePrice) || salePrice < 0 || !Number.isFinite(costPrice) || costPrice < 0) {
     res.status(400).json({ error: 'Datos de producto inválidos.' });
     return;
   }
 
-  if (p.id && p.expected_version !== undefined) {
+  if (p.id) {
     const { rows: curRows } = await pool.query('SELECT * FROM productos WHERE id = $1::uuid', [p.id]);
-    if (curRows.length > 0 && Number(curRows[0].version) !== Number(p.expected_version)) {
-      res.status(409).json({
-        error: 'Conflicto de versión: el producto fue modificado desde otro terminal.',
-        server_product: curRows[0],
-      });
-      return;
+    if (curRows.length > 0) {
+      const serverVersion = Number(curRows[0].version);
+      const legacyTransition = req.headers['x-legacy-product-sync'] === '1' && serverVersion === 1;
+      if (p.expected_version === undefined || p.expected_version === null) {
+        if (!legacyTransition) {
+          res.status(409).json({
+            error: 'Se requiere expected_version para actualizar un producto existente.',
+            server_product: curRows[0],
+          });
+          return;
+        }
+      } else if (Number(p.expected_version) !== serverVersion) {
+        res.status(409).json({
+          error: 'Conflicto de versión: el producto fue modificado desde otro terminal.',
+          server_product: curRows[0],
+        });
+        return;
+      }
     }
   }
 
@@ -626,46 +725,20 @@ router.post('/productos', requireAuth, requireRoles('admin', 'encargado'), async
     ]
   );
   res.json(rows[0]);
-});
+}));
 
 // 4. SINCRONIZACIÓN ATÓMICA E IDEMPOTENTE DE VENTAS OFFLINE
-router.post('/rpc/sync_venta', requireAuth, requireRoles('admin', 'encargado', 'cajero'), async (req, res) => {
+router.post('/rpc/sync_venta', requireAuth, requireRoles('admin', 'encargado', 'cajero'), asyncHandler(async (req, res) => {
+  const actor = (req as Request & { user: AuthUser }).user;
   const v = req.body || {};
-  if (!v.client_tx_id || !Array.isArray(v.items) || v.items.length === 0) {
-    res.status(400).json({ error: 'Venta inválida o sin ítems.' });
+  const saleVal = validateSalePayload(v);
+  if (!saleVal.valid) {
+    res.status(400).json({ error: saleVal.error });
     return;
   }
-
-  // Validación estricta de pagos y vuelto en servidor
   const pagos = Array.isArray(v.pagos) ? v.pagos : [];
-  const total = Number(v.total) || 0;
-  let cashPaid = 0;
-  let electronicPaid = 0;
-  let creditPaid = 0;
-  for (const p of pagos) {
-    const monto = Number(p.monto) || 0;
-    if (monto < 0) {
-      res.status(400).json({ error: 'Montos de pago negativos no permitidos.' });
-      return;
-    }
-    if (p.metodo === 'efectivo') cashPaid += monto;
-    else {
-      electronicPaid += monto;
-      if (p.metodo === 'cuenta_corriente') creditPaid += monto;
-    }
-  }
-  if (creditPaid > 0 && !v.cliente_id) {
-    res.status(400).json({ error: 'Las ventas en cuenta corriente requieren seleccionar un cliente.' });
-    return;
-  }
-  if (electronicPaid > total + 0.01) {
-    res.status(400).json({ error: 'Los pagos electrónicos no pueden superar el total de la venta.' });
-    return;
-  }
-  if (cashPaid + electronicPaid + 0.01 < total) {
-    res.status(400).json({ error: 'La suma de los pagos es menor al total de la venta.' });
-    return;
-  }
+  const total = saleVal.total!;
+  const creditPaid = saleVal.creditPaid!;
 
   const client = await pool.connect();
   try {
@@ -719,6 +792,12 @@ router.post('/rpc/sync_venta', requireAuth, requireRoles('admin', 'encargado', '
 
     const stockConflicts: { producto_id: string; producto_nombre: string; stock_resultante: number }[] = [];
 
+    const { rows: cfgRows } = await client.query(
+      `SELECT datos FROM configuracion_comercio WHERE id = 'default'`
+    );
+    const storeAllowsNegative = Boolean((cfgRows[0]?.datos as Record<string, unknown> | undefined)?.allow_negative_stock);
+    const serverAllowNegative = storeAllowsNegative || actor.rol === 'admin';
+
     for (const item of v.items) {
       await client.query(
         `INSERT INTO venta_items (id, venta_id, producto_id, producto_nombre, cantidad, precio_unitario, costo_unitario, descuento, subtotal)
@@ -726,7 +805,7 @@ router.post('/rpc/sync_venta', requireAuth, requireRoles('admin', 'encargado', '
         [item.id || null, ventaId, item.producto_id, item.producto_nombre, item.cantidad, item.precio_unitario, item.costo_unitario || 0, item.descuento || 0, item.subtotal]
       );
 
-      if (!v.allow_negative_stock) {
+      if (!serverAllowNegative) {
         const { rows: prodRows } = await client.query(
           'SELECT stock_actual FROM productos WHERE id = $1::uuid',
           [item.producto_id]
@@ -808,14 +887,14 @@ router.post('/rpc/sync_venta', requireAuth, requireRoles('admin', 'encargado', '
     res.json({ status: 'synced', venta_id: ventaId });
   } catch (err) {
     await client.query('ROLLBACK');
-    res.status(500).json({ error: (err as Error).message });
+    res.status(500).json({ error: sanitizeErrorMessage(err) });
   } finally {
     client.release();
   }
-});
+}));
 
 // 5. ENDPOINTS IDEMPOTENTES PARA ANULACIONES, INVENTARIO, CAJA, AUDITORÍA Y CONFIGURACIÓN
-router.post('/rpc/sync_venta_anulacion', requireAuth, requireRoles('admin', 'encargado'), async (req, res) => {
+router.post('/rpc/sync_venta_anulacion', requireAuth, requireRoles('admin', 'encargado'), asyncHandler(async (req, res) => {
   const body = req.body || {};
   const clientTxId = String(body.client_tx_id || '').trim();
   const estado = String(body.estado || 'voided').trim();
@@ -968,8 +1047,8 @@ router.post('/rpc/sync_venta_anulacion', requireAuth, requireRoles('admin', 'enc
 
     // 3. Trazabilidad en auditoría con clave estable vinculada a venta.id
     await client.query(
-      `INSERT INTO auditoria (client_tx_id, accion, entidad, entidad_id, detalle, device_id, usuario_nombre)
-       VALUES ($1, 'ANULACION_VENTA', 'sale', $2, $3::jsonb, $4, $5)
+      `INSERT INTO auditoria (client_tx_id, accion, entidad, entidad_id, detalle, device_id, usuario_nombre, synced_by)
+       VALUES ($1, 'ANULACION_VENTA', 'sale', $2, $3::jsonb, $4, $5, $6)
        ON CONFLICT (client_tx_id) DO NOTHING`,
       [
         `void_${venta.id}_audit`,
@@ -985,6 +1064,7 @@ router.post('/rpc/sync_venta_anulacion', requireAuth, requireRoles('admin', 'enc
         }),
         deviceId,
         usuarioNombre,
+        actorUser?.email || actorUser?.nombre_completo || actorUser?.id || 'sistema',
       ]
     );
 
@@ -1001,9 +1081,10 @@ router.post('/rpc/sync_venta_anulacion', requireAuth, requireRoles('admin', 'enc
   } finally {
     client.release();
   }
-});
+}));
 
-router.post('/rpc/sync_devolucion_parcial', requireAuth, requireRoles('admin', 'encargado'), async (req, res) => {
+router.post('/rpc/sync_devolucion_parcial', requireAuth, requireRoles('admin', 'encargado'), asyncHandler(async (req, res) => {
+  const actor = (req as Request & { user: AuthUser }).user;
   const r = req.body || {};
   const motivo = String(r.motivo || '').trim();
   if (!r.client_tx_id || !r.venta_id || !motivo || !Array.isArray(r.items) || r.items.length === 0) {
@@ -1210,8 +1291,8 @@ router.post('/rpc/sync_devolucion_parcial', requireAuth, requireRoles('admin', '
     }
 
     await client.query(
-      `INSERT INTO auditoria (client_tx_id, accion, entidad, entidad_id, detalle, usuario_nombre)
-       VALUES ($1, 'DEVOLUCION_PARCIAL_VENTA', 'sale', $2, $3::jsonb, $4)
+      `INSERT INTO auditoria (client_tx_id, accion, entidad, entidad_id, detalle, usuario_nombre, synced_by)
+       VALUES ($1, 'DEVOLUCION_PARCIAL_VENTA', 'sale', $2, $3::jsonb, $4, $5)
        ON CONFLICT (client_tx_id) DO NOTHING`,
       [
         `${r.client_tx_id}_audit`,
@@ -1223,7 +1304,8 @@ router.post('/rpc/sync_devolucion_parcial', requireAuth, requireRoles('admin', '
           monto_total: totalRefund,
           items: validatedItems,
         }),
-        r.usuario_nombre || 'Encargado',
+        r.usuario_nombre || actor.nombre_completo || 'Encargado',
+        actor.email || actor.nombre_completo || actor.id,
       ]
     );
 
@@ -1280,16 +1362,18 @@ router.post('/rpc/sync_devolucion_parcial', requireAuth, requireRoles('admin', '
     });
   } catch (err) {
     await client.query('ROLLBACK');
-    res.status(500).json({ error: (err as Error).message });
+    res.status(500).json({ error: sanitizeErrorMessage(err) });
   } finally {
     client.release();
   }
-});
+}));
 
-router.post('/inventario/movimientos', requireAuth, requireRoles('admin', 'encargado', 'repositor'), async (req, res) => {
+router.post('/inventario/movimientos', requireAuth, requireRoles('admin', 'encargado', 'repositor'), asyncHandler(async (req, res) => {
+  const actor = (req as Request & { user: AuthUser }).user;
   const m = req.body || {};
-  if (!m.client_tx_id || !m.producto_id) {
-    res.status(400).json({ error: 'Movimiento de inventario inválido.' });
+  const invVal = validateInventoryMovementPayload(m, actor.rol);
+  if (!invVal.valid) {
+    res.status(invVal.error?.includes('permisos') ? 403 : 400).json({ error: invVal.error });
     return;
   }
   const client = await pool.connect();
@@ -1306,140 +1390,236 @@ router.post('/inventario/movimientos', requireAuth, requireRoles('admin', 'encar
         m.id || null,
         m.client_tx_id,
         m.producto_id,
-        m.tipo,
-        Number(m.cantidad_delta) || 0,
+        invVal.tipo,
+        invVal.cantidadDelta,
         Number(m.stock_anterior) || 0,
         Number(m.stock_nuevo) || 0,
-        m.costo_unitario,
+        invVal.costoUnitario,
         m.motivo || '',
-        m.usuario_nombre || 'Sistema',
+        m.usuario_nombre || actor.nombre_completo || 'Sistema',
         m.autorizado_negativo,
         m.creado_en,
       ]
     );
 
-    if (inserted.length > 0 && m.tipo !== 'sale') {
-      await client.query(
-        `UPDATE productos
-         SET stock_actual = stock_actual + $1,
-             precio_costo = COALESCE(NULLIF($2::numeric, 0), precio_costo),
-             actualizado_en = now(),
-             version = version + 1
-         WHERE id = $3::uuid`,
-        [Number(m.cantidad_delta) || 0, m.costo_unitario || 0, m.producto_id]
-      );
+    if (inserted.length > 0) {
+      if (invVal.canUpdateCost) {
+        await client.query(
+          `UPDATE productos
+           SET stock_actual = stock_actual + $1,
+               precio_costo = COALESCE(NULLIF($2::numeric, 0), precio_costo),
+               actualizado_en = now(),
+               version = version + 1
+           WHERE id = $3::uuid`,
+          [invVal.cantidadDelta, invVal.costoUnitario || 0, m.producto_id]
+        );
+      } else {
+        await client.query(
+          `UPDATE productos
+           SET stock_actual = stock_actual + $1,
+               actualizado_en = now(),
+               version = version + 1
+           WHERE id = $2::uuid`,
+          [invVal.cantidadDelta, m.producto_id]
+        );
+      }
     }
 
     await client.query('COMMIT');
     res.json({ status: inserted.length > 0 ? 'synced' : 'already_synced' });
   } catch (err) {
     await client.query('ROLLBACK');
-    res.status(500).json({ error: (err as Error).message });
+    res.status(500).json({ error: sanitizeErrorMessage(err) });
   } finally {
     client.release();
   }
-});
+}));
 
-router.post('/caja/sesiones', requireAuth, requireRoles('admin', 'encargado', 'cajero'), async (req, res) => {
+router.post('/caja/sesiones', requireAuth, requireRoles('admin', 'encargado', 'cajero'), asyncHandler(async (req, res) => {
   const s = req.body || {};
   if (!s.client_tx_id) {
     res.status(400).json({ error: 'Sesión de caja inválida.' });
     return;
   }
-  await pool.query(
-    `INSERT INTO sesiones_caja (id, client_tx_id, usuario_apertura, abierta_en, monto_inicial, usuario_cierre, cerrada_en, efectivo_esperado, efectivo_contado, diferencia, estado, notas, device_id, resumen_cierre)
-     VALUES (COALESCE($1::uuid, gen_random_uuid()), $2, $3, COALESCE($4::timestamptz, now()), $5, $6, $7::timestamptz, $8, $9, $10, $11, $12, $13, $14::jsonb)
-     ON CONFLICT (id) DO UPDATE SET
-       usuario_cierre = EXCLUDED.usuario_cierre,
-       cerrada_en = EXCLUDED.cerrada_en,
-       efectivo_esperado = EXCLUDED.efectivo_esperado,
-       efectivo_contado = EXCLUDED.efectivo_contado,
-       diferencia = EXCLUDED.diferencia,
-       estado = EXCLUDED.estado,
-       notas = EXCLUDED.notas,
-       device_id = COALESCE(sesiones_caja.device_id, EXCLUDED.device_id),
-       resumen_cierre = COALESCE(EXCLUDED.resumen_cierre, sesiones_caja.resumen_cierre)`,
-    [
-      s.id || null,
-      s.client_tx_id,
-      s.usuario_apertura,
-      s.abierta_en,
-      s.monto_inicial || 0,
-      s.usuario_cierre,
-      s.cerrada_en,
-      s.efectivo_esperado,
-      s.efectivo_contado,
-      s.diferencia,
-      s.estado || 'open',
-      s.notas || '',
-      s.device_id || null,
-      s.resumen_cierre ? JSON.stringify(s.resumen_cierre) : null,
-    ]
-  );
-  if (s.device_id) {
-    const cleanDevice = String(s.device_id).trim();
-    if (cleanDevice) {
-      await pool
-        .query(
-          `INSERT INTO cajas (nombre, device_id, estado_conexion, ultima_sincronizacion)
-           VALUES ($1, $2, 'online', now())
-           ON CONFLICT (device_id) DO UPDATE SET estado_conexion = 'online', ultima_sincronizacion = now()`,
-          [`Caja ${cleanDevice}`, cleanDevice]
-        )
-        .catch(() => {});
+  const nextEstado = s.estado === 'closed' ? 'closed' : 'open';
+  const lockKey = String(s.id || s.client_tx_id);
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [lockKey]);
+
+    const { rows: existingRows } = await client.query(
+      `SELECT id, client_tx_id, estado
+       FROM sesiones_caja
+       WHERE client_tx_id = $1 OR ($2::uuid IS NOT NULL AND id = $2::uuid)
+       FOR UPDATE`,
+      [s.client_tx_id, s.id || null]
+    );
+
+    if (existingRows.length > 0) {
+      const existing = existingRows[0];
+      if (existing.estado === 'closed') {
+        if (existing.client_tx_id === s.client_tx_id && nextEstado === 'closed') {
+          await client.query('COMMIT');
+          res.json({ status: 'already_synced', sesion_id: existing.id });
+          return;
+        }
+        await client.query('ROLLBACK');
+        res.status(409).json({ error: 'La sesión de caja ya está cerrada y no puede reabrirse ni modificarse.' });
+        return;
+      }
+      if (existing.client_tx_id === s.client_tx_id && nextEstado === 'open') {
+        await client.query('COMMIT');
+        res.json({ status: 'already_synced', sesion_id: existing.id });
+        return;
+      }
     }
-  }
-  res.json({ status: 'synced' });
-});
 
-router.post('/caja/movimientos', requireAuth, requireRoles('admin', 'encargado', 'cajero'), async (req, res) => {
+    await client.query(
+      `INSERT INTO sesiones_caja (id, client_tx_id, usuario_apertura, abierta_en, monto_inicial, usuario_cierre, cerrada_en, efectivo_esperado, efectivo_contado, diferencia, estado, notas, device_id, resumen_cierre)
+       VALUES (COALESCE($1::uuid, gen_random_uuid()), $2, $3, COALESCE($4::timestamptz, now()), $5, $6, $7::timestamptz, $8, $9, $10, $11, $12, $13, $14::jsonb)
+       ON CONFLICT (id) DO UPDATE SET
+         usuario_cierre = EXCLUDED.usuario_cierre,
+         cerrada_en = EXCLUDED.cerrada_en,
+         efectivo_esperado = EXCLUDED.efectivo_esperado,
+         efectivo_contado = EXCLUDED.efectivo_contado,
+         diferencia = EXCLUDED.diferencia,
+         estado = EXCLUDED.estado,
+         notas = EXCLUDED.notas,
+         device_id = COALESCE(sesiones_caja.device_id, EXCLUDED.device_id),
+         resumen_cierre = COALESCE(EXCLUDED.resumen_cierre, sesiones_caja.resumen_cierre)
+       WHERE sesiones_caja.estado <> 'closed'`,
+      [
+        s.id || null,
+        s.client_tx_id,
+        s.usuario_apertura,
+        s.abierta_en,
+        Number(s.monto_inicial) || 0,
+        s.usuario_cierre,
+        s.cerrada_en,
+        s.efectivo_esperado,
+        s.efectivo_contado,
+        s.diferencia,
+        nextEstado,
+        s.notas || '',
+        s.device_id || null,
+        s.resumen_cierre ? JSON.stringify(s.resumen_cierre) : null,
+      ]
+    );
+
+    if (s.device_id) {
+      const cleanDevice = String(s.device_id).trim();
+      if (cleanDevice) {
+        await client
+          .query(
+            `INSERT INTO cajas (nombre, device_id, estado_conexion, ultima_sincronizacion)
+             VALUES ($1, $2, 'online', now())
+             ON CONFLICT (device_id) DO UPDATE SET estado_conexion = 'online', ultima_sincronizacion = now()`,
+            [`Caja ${cleanDevice}`, cleanDevice]
+          )
+          .catch(() => {});
+      }
+    }
+
+    await client.query('COMMIT');
+    res.json({ status: 'synced' });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    res.status(500).json({ error: sanitizeErrorMessage(err) });
+  } finally {
+    client.release();
+  }
+}));
+
+router.post('/caja/movimientos', requireAuth, requireRoles('admin', 'encargado', 'cajero'), asyncHandler(async (req, res) => {
+  const actor = (req as Request & { user: AuthUser }).user;
   const cm = req.body || {};
-  if (!cm.client_tx_id || !cm.sesion_id) {
-    res.status(400).json({ error: 'Movimiento de caja inválido.' });
+  const cmVal = validateCashMovementPayload(cm);
+  if (!cmVal.valid) {
+    res.status(400).json({ error: cmVal.error });
     return;
   }
-  await pool.query(
-    `INSERT INTO auditoria (client_tx_id, accion, entidad, entidad_id, detalle, usuario_nombre, creado_en)
-     VALUES ($1, $2, 'cash_movement', $3, $4::jsonb, $5, COALESCE($6::timestamptz, now()))
-     ON CONFLICT (client_tx_id) DO NOTHING`,
-    [
-      cm.client_tx_id,
-      `CAJA_${String(cm.tipo || 'MOV').toUpperCase()}`,
-      cm.sesion_id,
-      JSON.stringify({ monto: cm.monto, metodo: cm.metodo_pago, motivo: cm.motivo }),
-      cm.usuario_nombre || 'Cajero',
-      cm.creado_en,
-    ]
-  );
-  res.json({ status: 'synced' });
-});
 
-router.post('/auditoria', requireAuth, async (req, res) => {
+  const syncedBy = actor.email || actor.nombre_completo || actor.id;
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    // Mismo orden de bloqueo que /caja/sesiones (hashtext(sesion_id) -> FOR UPDATE en sesiones_caja) para evitar deadlocks
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [String(cm.sesion_id)]);
+
+    const { rows: sesRows } = await client.query(
+      'SELECT id, estado FROM sesiones_caja WHERE id = $1::uuid FOR UPDATE',
+      [cm.sesion_id]
+    );
+    if (sesRows.length === 0) {
+      await client.query('ROLLBACK');
+      res.status(404).json({ error: 'Sesión de caja no encontrada.' });
+      return;
+    }
+    if (sesRows[0].estado !== 'open') {
+      await client.query('ROLLBACK');
+      res.status(409).json({ error: 'No se pueden registrar movimientos sobre una sesión de caja cerrada.' });
+      return;
+    }
+
+    const { rows: ins } = await client.query(
+      `INSERT INTO auditoria (client_tx_id, accion, entidad, entidad_id, detalle, usuario_nombre, synced_by, creado_en)
+       VALUES ($1, $2, 'cash_movement', $3, $4::jsonb, $5, $6, COALESCE($7::timestamptz, now()))
+       ON CONFLICT (client_tx_id) DO NOTHING
+       RETURNING id`,
+      [
+        cm.client_tx_id,
+        `CAJA_${cmVal.tipo!.toUpperCase()}`,
+        cm.sesion_id,
+        JSON.stringify({ monto: cmVal.monto, metodo: cmVal.metodo_pago, motivo: cmVal.motivo }),
+        String(cm.usuario_nombre || actor.nombre_completo || 'Cajero').slice(0, 120),
+        syncedBy,
+        cm.creado_en,
+      ]
+    );
+
+    await client.query('COMMIT');
+    res.json({ status: ins.length > 0 ? 'synced' : 'already_synced' });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    res.status(500).json({ error: sanitizeErrorMessage(err) });
+  } finally {
+    client.release();
+  }
+}));
+
+router.post('/auditoria', requireAuth, asyncHandler(async (req, res) => {
+  const actor = (req as Request & { user: AuthUser }).user;
   const a = req.body || {};
-  if (!a.client_tx_id) {
-    res.status(400).json({ error: 'Registro de auditoría inválido.' });
+  const auditVal = validateClientAuditPayload(a);
+  if (!auditVal.valid) {
+    const isForbidden = auditVal.error?.includes('restringida') || auditVal.error?.includes('reservada');
+    res.status(isForbidden ? 403 : 400).json({ error: auditVal.error });
     return;
   }
+  const syncedBy = actor.email || actor.nombre_completo || 'sistema';
   await pool.query(
-    `INSERT INTO auditoria (id, client_tx_id, accion, entidad, entidad_id, detalle, device_id, usuario_nombre, creado_en)
-     VALUES (COALESCE($1::uuid, gen_random_uuid()), $2, $3, $4, $5, COALESCE($6::jsonb, '{}'::jsonb), $7, $8, COALESCE($9::timestamptz, now()))
+    `INSERT INTO auditoria (id, client_tx_id, accion, entidad, entidad_id, detalle, device_id, usuario_nombre, synced_by, creado_en)
+     VALUES (COALESCE($1::uuid, gen_random_uuid()), $2, $3, $4, $5, COALESCE($6::jsonb, '{}'::jsonb), $7, $8, $9, COALESCE($10::timestamptz, now()))
      ON CONFLICT (client_tx_id) DO NOTHING`,
     [
       a.id || null,
       a.client_tx_id,
-      a.accion,
-      a.entidad,
+      auditVal.accion,
+      auditVal.entidad,
       a.entidad_id || '',
       JSON.stringify(a.detalle || {}),
       a.device_id || '',
-      a.usuario_nombre || 'Sistema',
+      a.usuario_nombre || actor.nombre_completo || 'Sistema',
+      syncedBy,
       a.creado_en,
     ]
   );
   res.json({ status: 'synced' });
-});
+}));
 
-router.get('/configuracion', requireAuth, async (_req, res) => {
+router.get('/configuracion', requireAuth, asyncHandler(async (_req, res) => {
   const { rows } = await pool.query(
     `SELECT id, datos, version, actualizado_en FROM configuracion_comercio WHERE id = 'default'`
   );
@@ -1448,9 +1628,9 @@ router.get('/configuracion', requireAuth, async (_req, res) => {
     return;
   }
   res.json(rows[0]);
-});
+}));
 
-router.post('/configuracion', requireAuth, requireRoles('admin'), async (req, res) => {
+router.post('/configuracion', requireAuth, requireRoles('admin'), asyncHandler(async (req, res) => {
   const user = (req as Request & { user: AuthUser }).user;
   const normalized = normalizeStoreConfigPayload(req.body || {});
   const { rows } = await pool.query(
@@ -1489,10 +1669,10 @@ router.post('/configuracion', requireAuth, requireRoles('admin'), async (req, re
     .catch(() => {});
 
   res.json({ status: 'synced', configuracion: rows[0] });
-});
+}));
 
 // 6. STUDIO: SIMULADOR VISUAL DE PERMISOS (RLS)
-router.post('/studio/simulate-rls', requireAuth, requireRoles('admin', 'auditor'), async (req, res) => {
+router.post('/studio/simulate-rls', requireAuth, requireRoles('admin', 'auditor'), asyncHandler(async (req, res) => {
   const { role, action } = req.body as { role: PosRole; action: string };
   if (!VALID_ROLES.includes(role)) {
     res.status(400).json({ error: 'Rol inválido' });
@@ -1523,10 +1703,10 @@ router.post('/studio/simulate-rls', requireAuth, requireRoles('admin', 'auditor'
   }
 
   return res.json({ role, permissions: perms });
-});
+}));
 
 // 7. STUDIO: MONITOR DE SALUD, CAJAS Y STOCK BAJO
-router.get('/studio/health', requireAuth, async (_req, res) => {
+router.get('/studio/health', requireAuth, requireRoles('admin', 'encargado', 'auditor'), asyncHandler(async (_req, res) => {
   const [cajas, lowStock, dbStats] = await Promise.all([
     pool.query('SELECT * FROM cajas ORDER BY ultima_sincronizacion DESC NULLS LAST'),
     pool.query('SELECT id, nombre, stock_actual, stock_minimo FROM productos WHERE activo = true AND stock_actual <= stock_minimo'),
@@ -1540,10 +1720,10 @@ router.get('/studio/health', requireAuth, async (_req, res) => {
     low_stock_alerts: lowStock.rows,
     timestamp: new Date().toISOString(),
   });
-});
+}));
 
 // 8. STUDIO: RESPALDOS AUTOMÁTICOS, MANUALES, HISTORIAL Y DESCARGA SEGURA DESDE MINIO
-router.get('/studio/backups', requireAuth, requireRoles('admin', 'auditor'), async (_req, res) => {
+router.get('/studio/backups', requireAuth, requireRoles('admin', 'auditor'), asyncHandler(async (_req, res) => {
   try {
     const history = await listBackupHistory(BACKUP_DIR);
     res.json(
@@ -1558,9 +1738,9 @@ router.get('/studio/backups', requireAuth, requireRoles('admin', 'auditor'), asy
   } catch (err) {
     res.status(500).json({ error: sanitizeErrorMessage(err) });
   }
-});
+}));
 
-router.post('/studio/backups/run', requireAuth, requireRoles('admin'), async (req, res) => {
+router.post('/studio/backups/run', requireAuth, requireRoles('admin'), asyncHandler(async (req, res) => {
   const user = (req as Request & { user: AuthUser }).user;
   const actor = user.email || user.nombre_completo || 'admin';
   try {
@@ -1604,9 +1784,9 @@ router.post('/studio/backups/run', requireAuth, requireRoles('admin'), async (re
       .catch(() => {});
     res.status(500).json({ error: safeMsg });
   }
-});
+}));
 
-router.get('/studio/backups/:filename/download', requireAuth, requireRoles('admin', 'auditor'), async (req, res) => {
+router.get('/studio/backups/:filename/download', requireAuth, requireRoles('admin', 'auditor'), asyncHandler(async (req, res) => {
   const rawName = String(req.params.filename || '');
   const safeName = path.basename(rawName);
   if (rawName !== safeName || !isValidBackupFilename(safeName)) {
@@ -1653,10 +1833,10 @@ router.get('/studio/backups/:filename/download', requireAuth, requireRoles('admi
   } catch (err) {
     res.status(500).json({ error: sanitizeErrorMessage(err) });
   }
-});
+}));
 
 // 9. ADMINISTRACIÓN CENTRALIZADA DE USUARIOS, PINS Y TERMINALES/CAJAS
-router.get('/studio/users', requireAuth, requireRoles('admin'), async (_req, res) => {
+router.get('/studio/users', requireAuth, requireRoles('admin'), asyncHandler(async (_req, res) => {
   const { rows } = await pool.query(
     `SELECT id, sucursal_id, nombre_completo, email, (pin_hash IS NOT NULL) AS pin_hash, rol,
             failed_pin_attempts, pin_locked_until, token_version, es_favorito, activo,
@@ -1665,9 +1845,9 @@ router.get('/studio/users', requireAuth, requireRoles('admin'), async (_req, res
      ORDER BY creado_en ASC`
   );
   res.json(rows.map((r) => sanitizeUserRow({ ...r, pin_hash: r.pin_hash ? 'set' : null })));
-});
+}));
 
-router.post('/studio/users', requireAuth, requireRoles('admin'), async (req, res) => {
+router.post('/studio/users', requireAuth, requireRoles('admin'), asyncHandler(async (req, res) => {
   const actor = (req as Request & { user: AuthUser }).user;
   const { nombre_completo, email, password, pin, rol } = req.body || {};
   const passCheck = validatePasswordStrength(password);
@@ -1751,9 +1931,9 @@ router.post('/studio/users', requireAuth, requireRoles('admin'), async (req, res
   );
 
   res.status(txResult.status).json(txResult.body);
-});
+}));
 
-router.patch('/studio/users/:id', requireAuth, requireRoles('admin'), async (req, res) => {
+router.patch('/studio/users/:id', requireAuth, requireRoles('admin'), asyncHandler(async (req, res) => {
   const actor = (req as Request & { user: AuthUser }).user;
   const targetId = String(req.params.id || '').trim();
   const body = req.body || {};
@@ -1950,16 +2130,16 @@ router.patch('/studio/users/:id', requireAuth, requireRoles('admin'), async (req
   );
 
   res.status(txResult.status).json(txResult.body);
-});
+}));
 
-router.get('/studio/cajas', requireAuth, requireRoles('admin', 'encargado', 'auditor'), async (_req, res) => {
+router.get('/studio/cajas', requireAuth, requireRoles('admin', 'encargado', 'auditor'), asyncHandler(async (_req, res) => {
   const { rows } = await pool.query(
     'SELECT * FROM cajas ORDER BY ultima_sincronizacion DESC NULLS LAST, creado_en ASC'
   );
   res.json(rows);
-});
+}));
 
-router.post('/cajas/heartbeat', requireAuth, async (req, res) => {
+router.post('/cajas/heartbeat', requireAuth, asyncHandler(async (req, res) => {
   const body = req.body || {};
   const deviceId = String(body.device_id || '').trim();
   if (!deviceId) {
@@ -1983,9 +2163,9 @@ router.post('/cajas/heartbeat', requireAuth, async (req, res) => {
   );
 
   res.json({ caja: rows[0], activa: Boolean(rows[0]?.activa ?? true) });
-});
+}));
 
-router.patch('/studio/cajas/:id', requireAuth, requireRoles('admin'), async (req, res) => {
+router.patch('/studio/cajas/:id', requireAuth, requireRoles('admin'), asyncHandler(async (req, res) => {
   const actor = (req as Request & { user: AuthUser }).user;
   const cajaId = String(req.params.id || '').trim();
   const patch = sanitizeCajaPatch(req.body || {});
@@ -2035,15 +2215,15 @@ router.patch('/studio/cajas/:id', requireAuth, requireRoles('admin'), async (req
     .catch(() => {});
 
   res.json(updated[0]);
-});
+}));
 
 // 10. FASE 5: PROVEEDORES, COMPRAS, CLIENTES Y CUENTAS CORRIENTES
-router.get('/proveedores', requireAuth, async (_req, res) => {
+router.get('/proveedores', requireAuth, requireRoles('admin', 'encargado', 'auditor'), asyncHandler(async (_req, res) => {
   const { rows } = await pool.query('SELECT * FROM proveedores ORDER BY nombre ASC');
   res.json(rows);
-});
+}));
 
-router.get('/proveedores/sync', requireAuth, requireRoles('admin', 'encargado', 'auditor'), async (req, res) => {
+router.get('/proveedores/sync', requireAuth, requireRoles('admin', 'encargado', 'auditor'), asyncHandler(async (req, res) => {
   const updatedSince = typeof req.query.updated_since === 'string' ? req.query.updated_since.trim() : '';
   const { rows: timeRows } = await pool.query('SELECT now() AS server_time');
   const serverTime = timeRows[0].server_time;
@@ -2056,9 +2236,9 @@ router.get('/proveedores/sync', requireAuth, requireRoles('admin', 'encargado', 
     : await pool.query('SELECT * FROM proveedores ORDER BY nombre ASC');
 
   res.json({ server_time: serverTime, suppliers: rows });
-});
+}));
 
-router.post('/proveedores', requireAuth, requireRoles('admin', 'encargado'), async (req, res) => {
+router.post('/proveedores', requireAuth, requireRoles('admin', 'encargado'), asyncHandler(async (req, res) => {
   const p = req.body || {};
   if (!p.nombre || !String(p.nombre).trim()) {
     res.status(400).json({ error: 'El nombre del proveedor es obligatorio.' });
@@ -2091,12 +2271,14 @@ router.post('/proveedores', requireAuth, requireRoles('admin', 'encargado'), asy
     ]
   );
   res.json(rows[0]);
-});
+}));
 
-router.post('/rpc/sync_compra', requireAuth, requireRoles('admin', 'encargado'), async (req, res) => {
+router.post('/rpc/sync_compra', requireAuth, requireRoles('admin', 'encargado'), asyncHandler(async (req, res) => {
+  const actor = (req as Request & { user: AuthUser }).user;
   const c = req.body || {};
-  if (!c.client_tx_id || !Array.isArray(c.items) || c.items.length === 0) {
-    res.status(400).json({ error: 'Compra inválida o sin ítems.' });
+  const purVal = validatePurchasePayload(c);
+  if (!purVal.valid) {
+    res.status(400).json({ error: purVal.error });
     return;
   }
 
@@ -2112,8 +2294,8 @@ router.post('/rpc/sync_compra', requireAuth, requireRoles('admin', 'encargado'),
       return;
     }
 
-    const total = Number(c.total) || 0;
-    const initialPay = Math.max(0, Math.min(total, Number(c.monto_pagado_inicial) || 0));
+    const total = purVal.total!;
+    const initialPay = purVal.initialPay!;
 
     const { rows: compraRows } = await client.query(
       `INSERT INTO compras (id, client_tx_id, proveedor_id, proveedor_nombre, numero_comprobante, total, monto_pagado_inicial, metodo_pago_inicial, notas, device_id, usuario_nombre, creado_en_cliente)
@@ -2143,10 +2325,9 @@ router.post('/rpc/sync_compra', requireAuth, requireRoles('admin', 'encargado'),
     }
     const compraId = compraRows[0].id;
 
-    for (const it of c.items) {
-      const qty = Number(it.cantidad) || 0;
-      const unitCost = Math.max(0, Number(it.costo_unitario) || 0);
-      if (qty <= 0) continue;
+    for (const it of purVal.items!) {
+      const qty = it.cantidad;
+      const unitCost = it.costo_unitario;
 
       await client.query(
         `INSERT INTO compra_items (id, compra_id, producto_id, producto_nombre, cantidad, costo_unitario, subtotal)
@@ -2263,14 +2444,15 @@ router.post('/rpc/sync_compra', requireAuth, requireRoles('admin', 'encargado'),
     }
 
     await client.query(
-      `INSERT INTO auditoria (client_tx_id, accion, entidad, entidad_id, detalle, usuario_nombre)
-       VALUES ($1, 'COMPRA_PROVEEDOR', 'purchase', $2, $3::jsonb, $4)
+      `INSERT INTO auditoria (client_tx_id, accion, entidad, entidad_id, detalle, usuario_nombre, synced_by)
+       VALUES ($1, 'COMPRA_PROVEEDOR', 'purchase', $2, $3::jsonb, $4, $5)
        ON CONFLICT (client_tx_id) DO NOTHING`,
       [
         `${c.client_tx_id}_audit`,
         compraId,
         JSON.stringify({ proveedor_id: c.proveedor_id, total, initialPay, items: c.items.length }),
-        c.usuario_nombre || 'Admin',
+        c.usuario_nombre || actor.nombre_completo || 'Admin',
+        actor.email || actor.nombre_completo || actor.id,
       ]
     );
 
@@ -2278,13 +2460,14 @@ router.post('/rpc/sync_compra', requireAuth, requireRoles('admin', 'encargado'),
     res.json({ status: 'synced', compra_id: compraId });
   } catch (err) {
     await client.query('ROLLBACK');
-    res.status(500).json({ error: (err as Error).message });
+    res.status(500).json({ error: sanitizeErrorMessage(err) });
   } finally {
     client.release();
   }
-});
+}));
 
-router.post('/rpc/sync_pago_proveedor', requireAuth, requireRoles('admin', 'encargado'), async (req, res) => {
+router.post('/rpc/sync_pago_proveedor', requireAuth, requireRoles('admin', 'encargado'), asyncHandler(async (req, res) => {
+  const actor = (req as Request & { user: AuthUser }).user;
   const m = req.body || {};
   const monto = Number(m.monto) || 0;
   if (!m.client_tx_id || !m.proveedor_id || monto <= 0) {
@@ -2337,10 +2520,10 @@ router.post('/rpc/sync_pago_proveedor', requireAuth, requireRoles('admin', 'enca
         [newBal, m.proveedor_id]
       );
       await client.query(
-        `INSERT INTO auditoria (client_tx_id, accion, entidad, entidad_id, detalle, usuario_nombre)
-         VALUES ($1, 'PAGO_PROVEEDOR', 'supplier', $2, $3::jsonb, $4)
+        `INSERT INTO auditoria (client_tx_id, accion, entidad, entidad_id, detalle, usuario_nombre, synced_by)
+         VALUES ($1, 'PAGO_PROVEEDOR', 'supplier', $2, $3::jsonb, $4, $5)
          ON CONFLICT (client_tx_id) DO NOTHING`,
-        [`${m.client_tx_id}_audit`, m.proveedor_id, JSON.stringify({ monto, prevBal, newBal }), m.usuario_nombre || 'Admin']
+        [`${m.client_tx_id}_audit`, m.proveedor_id, JSON.stringify({ monto, prevBal, newBal }), m.usuario_nombre || actor.nombre_completo || 'Admin', actor.email || actor.nombre_completo || actor.id]
       );
     }
 
@@ -2348,18 +2531,18 @@ router.post('/rpc/sync_pago_proveedor', requireAuth, requireRoles('admin', 'enca
     res.json({ status: ins.length > 0 ? 'synced' : 'already_synced' });
   } catch (err) {
     await client.query('ROLLBACK');
-    res.status(500).json({ error: (err as Error).message });
+    res.status(500).json({ error: sanitizeErrorMessage(err) });
   } finally {
     client.release();
   }
-});
+}));
 
-router.get('/clientes', requireAuth, async (_req, res) => {
+router.get('/clientes', requireAuth, requireRoles('admin', 'encargado', 'cajero', 'auditor'), asyncHandler(async (_req, res) => {
   const { rows } = await pool.query('SELECT * FROM clientes ORDER BY nombre ASC');
   res.json(rows);
-});
+}));
 
-router.get('/clientes/sync', requireAuth, requireRoles('admin', 'encargado', 'cajero', 'auditor'), async (req, res) => {
+router.get('/clientes/sync', requireAuth, requireRoles('admin', 'encargado', 'cajero', 'auditor'), asyncHandler(async (req, res) => {
   const updatedSince = typeof req.query.updated_since === 'string' ? req.query.updated_since.trim() : '';
   const { rows: timeRows } = await pool.query('SELECT now() AS server_time');
   const serverTime = timeRows[0].server_time;
@@ -2372,9 +2555,9 @@ router.get('/clientes/sync', requireAuth, requireRoles('admin', 'encargado', 'ca
     : await pool.query('SELECT * FROM clientes ORDER BY nombre ASC');
 
   res.json({ server_time: serverTime, customers: rows });
-});
+}));
 
-router.post('/clientes', requireAuth, requireRoles('admin', 'encargado'), async (req, res) => {
+router.post('/clientes', requireAuth, requireRoles('admin', 'encargado'), asyncHandler(async (req, res) => {
   const c = req.body || {};
   if (!c.nombre || !String(c.nombre).trim()) {
     res.status(400).json({ error: 'El nombre del cliente es obligatorio.' });
@@ -2409,9 +2592,10 @@ router.post('/clientes', requireAuth, requireRoles('admin', 'encargado'), async 
     ]
   );
   res.json(rows[0]);
-});
+}));
 
-router.post('/rpc/sync_pago_cuenta_corriente', requireAuth, requireRoles('admin', 'encargado', 'cajero'), async (req, res) => {
+router.post('/rpc/sync_pago_cuenta_corriente', requireAuth, requireRoles('admin', 'encargado', 'cajero'), asyncHandler(async (req, res) => {
+  const actor = (req as Request & { user: AuthUser }).user;
   const m = req.body || {};
   const monto = Number(m.monto) || 0;
   if (!m.client_tx_id || !m.cliente_id || monto <= 0) {
@@ -2463,14 +2647,15 @@ router.post('/rpc/sync_pago_cuenta_corriente', requireAuth, requireRoles('admin'
         [newBal, m.cliente_id]
       );
       await client.query(
-        `INSERT INTO auditoria (client_tx_id, accion, entidad, entidad_id, detalle, usuario_nombre)
-         VALUES ($1, 'PAGO_CUENTA_CORRIENTE', 'customer', $2, $3::jsonb, $4)
+        `INSERT INTO auditoria (client_tx_id, accion, entidad, entidad_id, detalle, usuario_nombre, synced_by)
+         VALUES ($1, 'PAGO_CUENTA_CORRIENTE', 'customer', $2, $3::jsonb, $4, $5)
          ON CONFLICT (client_tx_id) DO NOTHING`,
         [
           `${m.client_tx_id}_audit`,
           m.cliente_id,
           JSON.stringify({ monto, prevBal, newBal, metodo_pago: m.metodo_pago || 'efectivo', sesion_caja_id: m.sesion_caja_id || null }),
-          m.usuario_nombre || 'Cajero',
+          m.usuario_nombre || actor.nombre_completo || 'Cajero',
+          actor.email || actor.nombre_completo || actor.id,
         ]
       );
     }
@@ -2479,14 +2664,14 @@ router.post('/rpc/sync_pago_cuenta_corriente', requireAuth, requireRoles('admin'
     res.json({ status: ins.length > 0 ? 'synced' : 'already_synced' });
   } catch (err) {
     await client.query('ROLLBACK');
-    res.status(500).json({ error: (err as Error).message });
+    res.status(500).json({ error: sanitizeErrorMessage(err) });
   } finally {
     client.release();
   }
-});
+}));
 
 // 11. FASE 6: INFORMES CONSOLIDADOS Y AUDITORÍA MULTI-TERMINAL
-router.get('/reportes/consolidado', requireAuth, requireRoles('admin', 'encargado', 'auditor'), async (req, res) => {
+router.get('/reportes/consolidado', requireAuth, requireRoles('admin', 'encargado', 'auditor'), asyncHandler(async (req, res) => {
   const user = (req as Request & { user: AuthUser }).user;
   const perms = ROLE_MATRIX[user.rol];
   const canSeeCost = Boolean(perms?.canReadCostPrice);
@@ -2583,9 +2768,9 @@ router.get('/reportes/consolidado', requireAuth, requireRoles('admin', 'encargad
     movimientos_proveedor: canSeeCost ? movProvRes.rows : [],
     movimientos_cuenta_corriente: movCliRes.rows,
   });
-});
+}));
 
-router.get('/auditoria', requireAuth, requireRoles('admin', 'encargado', 'auditor'), async (req, res) => {
+router.get('/auditoria', requireAuth, requireRoles('admin', 'encargado', 'auditor'), asyncHandler(async (req, res) => {
   const desde = typeof req.query.desde === 'string' && req.query.desde.trim() ? `${req.query.desde.trim()}T00:00:00` : null;
   const hasta = typeof req.query.hasta === 'string' && req.query.hasta.trim() ? `${req.query.hasta.trim()}T23:59:59.999` : null;
   const usuario = typeof req.query.usuario === 'string' && req.query.usuario.trim() ? req.query.usuario.trim() : null;
@@ -2597,7 +2782,7 @@ router.get('/auditoria', requireAuth, requireRoles('admin', 'encargado', 'audito
     `SELECT * FROM auditoria
      WHERE ($1::timestamptz IS NULL OR creado_en >= $1::timestamptz)
        AND ($2::timestamptz IS NULL OR creado_en <= $2::timestamptz)
-       AND ($3::text IS NULL OR usuario_nombre = $3)
+       AND ($3::text IS NULL OR usuario_nombre = $3 OR synced_by = $3)
        AND ($4::text IS NULL OR device_id = $4)
        AND ($5::text IS NULL OR entidad = $5)
        AND ($6::text IS NULL OR accion ILIKE '%' || $6 || '%')
@@ -2606,4 +2791,4 @@ router.get('/auditoria', requireAuth, requireRoles('admin', 'encargado', 'audito
     [desde, hasta, usuario, deviceId, entidad, accion]
   );
   res.json(rows);
-});
+}));

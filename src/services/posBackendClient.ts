@@ -522,6 +522,13 @@ export async function backendGetBackupDownloadUrl(filename: string) {
   );
 }
 
+export async function backendRequestWsTicket(): Promise<string> {
+  const data = await apiFetch<{ ticket: string; expires_in_ms: number }>('/api/auth/ws-ticket', {
+    method: 'POST',
+  });
+  return data.ticket;
+}
+
 export function subscribePosRealtime(
   onEvent: (data: unknown) => void,
   onStatusChange?: (connected: boolean) => void
@@ -535,11 +542,24 @@ export function subscribePosRealtime(
   let retryTimer: number | null = null;
   let attempt = 0;
 
-  const connect = () => {
+  const connect = async () => {
     if (closed) return;
     const currentToken = getBackendToken();
     if (!currentToken) return;
-    const wsUrl = `${BACKEND_URL.replace(/^http/, 'ws')}/realtime?token=${encodeURIComponent(currentToken)}`;
+    let ticket = '';
+    try {
+      ticket = await backendRequestWsTicket();
+    } catch {
+      onStatusChange?.(false);
+      if (!closed) {
+        attempt = Math.min(attempt + 1, 6);
+        const delay = Math.min(30000, 1000 * Math.pow(2, attempt));
+        retryTimer = window.setTimeout(connect, delay);
+      }
+      return;
+    }
+    if (closed || !ticket) return;
+    const wsUrl = `${BACKEND_URL.replace(/^http/, 'ws')}/realtime?ticket=${encodeURIComponent(ticket)}`;
     ws = new WebSocket(wsUrl);
 
     ws.onopen = () => {
