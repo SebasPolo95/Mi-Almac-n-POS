@@ -1,0 +1,333 @@
+name: Validar P1.4 (Seguridad, Concurrencia y PostgreSQL 16)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/validate-p1-4-postgres.yml'
+      - 'backend/db/init.sql'
+      - 'backend/db/migrations/**'
+      - 'backend/src/**'
+      - 'backend/package.json'
+      - 'backend/package-lock.json'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'src/services/**'
+      - 'src/sync/**'
+      - 'tests/p1_4_security_stability.test.mjs'
+      - 'tests/p1_4_postgres.integration.mjs'
+      - 'tests/p1_1_postgres.integration.mjs'
+  pull_request:
+    paths:
+      - '.github/workflows/validate-p1-4-postgres.yml'
+      - 'backend/db/init.sql'
+      - 'backend/db/migrations/**'
+      - 'backend/src/**'
+      - 'backend/package.json'
+      - 'backend/package-lock.json'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'src/services/**'
+      - 'src/sync/**'
+      - 'tests/p1_4_security_stability.test.mjs'
+      - 'tests/p1_4_postgres.integration.mjs'
+      - 'tests/p1_1_postgres.integration.mjs'
+
+jobs:
+  validate-p1-4-postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: mi_almacen_pos
+          POSTGRES_USER: pos_admin
+          POSTGRES_PASSWORD: ci_p14_pg16_test_only_2026
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U pos_admin -d mi_almacen_pos"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      PGHOST: 127.0.0.1
+      PGPORT: '5432'
+      PGUSER: pos_admin
+      PGDATABASE: mi_almacen_pos
+      PGPASSWORD: ci_p14_pg16_test_only_2026
+
+    steps:
+      - name: Descargar código (fetch-depth 0 para extraer esquema histórico real)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configurar Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Enmascarar credenciales de prueba y verificar cliente PostgreSQL
+        run: |
+          echo "::add-mask::$PGPASSWORD"
+          if ! command -v psql >/dev/null 2>&1 || ! command -v pg_isready >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq postgresql-client
+          fi
+          psql --version
+
+      - name: Instalar dependencias (npm ci en raíz y backend) y compilar
+        run: |
+          npm ci
+          npm --prefix backend ci
+          npm run build
+          npm --prefix backend run build
+
+      - name: 1. Verificar conexión real a PostgreSQL 16
+        run: |
+          for i in $(seq 1 30); do
+            if pg_isready -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" -d "$PGDATABASE" >/dev/null 2>&1; then
+              echo "PostgreSQL 16 disponible en intento $i"
+              break
+            fi
+            sleep 2
+          done
+          pg_isready -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" -d "$PGDATABASE"
+          psql -v ON_ERROR_STOP=1 -c "SELECT version();"
+
+      - name: 2-4. Inicializar base limpia, aplicar migración 008 y verificar idempotencia
+        run: |
+          psql -v ON_ERROR_STOP=1 -f backend/db/init.sql
+          for mig in backend/db/migrations/*.sql; do
+            echo "Aplicando $mig..."
+            psql -v ON_ERROR_STOP=1 -f "$mig"
+          done
+          echo "Re-aplicando migración 008 para comprobar idempotencia..."
+          psql -v ON_ERROR_STOP=1 -f backend/db/migrations/008_phase1_4_security_and_stability.sql
+          psql -v ON_ERROR_STOP=1 -c "
+            SELECT table_name, column_name, column_default, is_nullable
+            FROM information_schema.columns
+            WHERE table_schema = 'public'
+              AND (
+                (table_name = 'perfiles_usuario' AND column_name IN ('failed_login_attempts', 'login_locked_until'))
+                OR (table_name = 'auditoria' AND column_name = 'synced_by')
+              )
+            ORDER BY table_name, column_name;
+          "
+
+      - name: 5. Comprobar migración 008 sobre esquema histórico real (commit 868c6d8d8d50559dc0b6b6ea13c61dc04b2975f7)
+        run: |
+          HIST_COMMIT="868c6d8d8d50559dc0b6b6ea13c61dc04b2975f7"
+
+          if ! git cat-file -e "${HIST_COMMIT}^{commit}" 2>/dev/null; then
+            echo "ERROR: El commit histórico requerido ${HIST_COMMIT} no existe en el historial Git."
+            exit 1
+          fi
+
+          if ! git cat-file -e "${HIST_COMMIT}:backend/db/init.sql" 2>/dev/null; then
+            echo "ERROR: backend/db/init.sql no existe en el commit ${HIST_COMMIT}."
+            exit 1
+          fi
+
+          git show "${HIST_COMMIT}:backend/db/init.sql" > /tmp/hist_init.sql
+
+          if grep -qE "failed_login_attempts|login_locked_until|synced_by" /tmp/hist_init.sql; then
+            echo "ERROR: El init.sql del commit ${HIST_COMMIT} ya contiene columnas P1.4."
+            exit 1
+          fi
+
+          HIST_MIGRATIONS=(
+            "backend/db/migrations/002_phase2_security_and_roles.sql"
+            "backend/db/migrations/003_phase3_sync_and_versions.sql"
+            "backend/db/migrations/004_phase4_pos_cash_registers.sql"
+            "backend/db/migrations/005_phase5_purchases_suppliers_customers.sql"
+            "backend/db/migrations/006_phase6_reports_audit_indexes.sql"
+            "backend/db/migrations/007_phase9_backups_and_admin.sql"
+          )
+
+          for mig in "${HIST_MIGRATIONS[@]}"; do
+            if ! git cat-file -e "${HIST_COMMIT}:${mig}" 2>/dev/null; then
+              echo "ERROR: Falta la migración histórica ${mig} en el commit ${HIST_COMMIT}."
+              exit 1
+            fi
+          done
+
+          psql -v ON_ERROR_STOP=1 -d postgres -c "DROP DATABASE IF EXISTS mi_almacen_pos_hist;"
+          psql -v ON_ERROR_STOP=1 -d postgres -c "CREATE DATABASE mi_almacen_pos_hist OWNER pos_admin;"
+
+          PGDATABASE=mi_almacen_pos_hist psql -v ON_ERROR_STOP=1 -f /tmp/hist_init.sql
+          for mig in "${HIST_MIGRATIONS[@]}"; do
+            echo "Aplicando migración histórica ${mig} desde ${HIST_COMMIT}..."
+            git show "${HIST_COMMIT}:${mig}" > /tmp/hist_mig.sql
+            PGDATABASE=mi_almacen_pos_hist psql -v ON_ERROR_STOP=1 -f /tmp/hist_mig.sql
+          done
+
+          echo "Verificando en information_schema.columns que el esquema histórico (init.sql + 002-007) NO tenga columnas P1.4 antes de 008..."
+          PRE_COLS="$(PGDATABASE=mi_almacen_pos_hist psql -v ON_ERROR_STOP=1 -tAc "
+            SELECT table_name || '.' || column_name
+            FROM information_schema.columns
+            WHERE table_schema = 'public'
+              AND (
+                (table_name = 'perfiles_usuario' AND column_name IN ('failed_login_attempts', 'login_locked_until'))
+                OR (table_name = 'auditoria' AND column_name = 'synced_by')
+              )
+            ORDER BY table_name, column_name;
+          ")"
+          if [ -n "$PRE_COLS" ]; then
+            echo "ERROR: El esquema histórico ya contiene columnas de P1.4 antes de aplicar la migración 008: $PRE_COLS"
+            exit 1
+          fi
+
+          echo "Aplicando migración 008 sobre el esquema histórico reconstruido..."
+          PGDATABASE=mi_almacen_pos_hist psql -v ON_ERROR_STOP=1 -f backend/db/migrations/008_phase1_4_security_and_stability.sql
+
+          PGDATABASE=mi_almacen_pos_hist psql -v ON_ERROR_STOP=1 -c "
+            DO \$\$
+            DECLARE
+              v_cnt INT;
+              v_def_attempts TEXT;
+              v_def_synced TEXT;
+              v_idx_cnt INT;
+            BEGIN
+              SELECT COUNT(*), MAX(column_default) INTO v_cnt, v_def_attempts
+              FROM information_schema.columns
+              WHERE table_schema='public' AND table_name='perfiles_usuario' AND column_name='failed_login_attempts' AND is_nullable='NO';
+              IF v_cnt <> 1 OR COALESCE(v_def_attempts, '') !~ '^0' THEN
+                RAISE EXCEPTION 'Columna failed_login_attempts inválida (cnt=%, default=%)', v_cnt, v_def_attempts;
+              END IF;
+
+              SELECT COUNT(*) INTO v_cnt
+              FROM information_schema.columns
+              WHERE table_schema='public' AND table_name='perfiles_usuario' AND column_name='login_locked_until';
+              IF v_cnt <> 1 THEN
+                RAISE EXCEPTION 'Falta columna login_locked_until (cnt=%)', v_cnt;
+              END IF;
+
+              SELECT COUNT(*), MAX(column_default) INTO v_cnt, v_def_synced
+              FROM information_schema.columns
+              WHERE table_schema='public' AND table_name='auditoria' AND column_name='synced_by' AND is_nullable='NO';
+              IF v_cnt <> 1 OR COALESCE(v_def_synced, '') !~ '^''''::text$' THEN
+                RAISE EXCEPTION 'Columna synced_by inválida (cnt=%, default=%)', v_cnt, v_def_synced;
+              END IF;
+
+              SELECT COUNT(*) INTO v_idx_cnt
+              FROM pg_indexes
+              WHERE schemaname='public' AND tablename='auditoria' AND indexname='idx_auditoria_synced_by';
+              IF v_idx_cnt <> 1 THEN
+                RAISE EXCEPTION 'Índice idx_auditoria_synced_by inválido (cnt=%)', v_idx_cnt;
+              END IF;
+            END \$\$;
+          "
+
+          echo "Re-aplicando migración 008 sobre base histórica para comprobar idempotencia..."
+          PGDATABASE=mi_almacen_pos_hist psql -v ON_ERROR_STOP=1 -f backend/db/migrations/008_phase1_4_security_and_stability.sql
+
+          PGDATABASE=mi_almacen_pos_hist psql -v ON_ERROR_STOP=1 -c "
+            DO \$\$
+            DECLARE
+              c_cnt INT;
+              i_cnt INT;
+            BEGIN
+              SELECT COUNT(*) INTO c_cnt
+              FROM information_schema.columns
+              WHERE table_schema='public'
+                AND ((table_name='perfiles_usuario' AND column_name IN ('failed_login_attempts','login_locked_until'))
+                  OR (table_name='auditoria' AND column_name='synced_by'));
+              IF c_cnt <> 3 THEN
+                RAISE EXCEPTION 'Se esperaban exactamente 3 columnas tras re-ejecutar 008, actual: %', c_cnt;
+              END IF;
+
+              SELECT COUNT(*) INTO i_cnt
+              FROM pg_indexes
+              WHERE schemaname='public' AND tablename='auditoria' AND indexname='idx_auditoria_synced_by';
+              IF i_cnt <> 1 THEN
+                RAISE EXCEPTION 'Se esperaba exactamente 1 índice idx_auditoria_synced_by, actual: %', i_cnt;
+              END IF;
+            END \$\$;
+          "
+
+          psql -v ON_ERROR_STOP=1 -d postgres -c "DROP DATABASE IF EXISTS mi_almacen_pos_hist;"
+          rm -f /tmp/hist_init.sql /tmp/hist_mig.sql
+          echo "HIST_MIGRATION_STATUS=verified_against_${HIST_COMMIT}" >> "$GITHUB_ENV"
+
+      - name: 6. Ejecutar pruebas P1.4 existentes y suite completa unitaria
+        run: |
+          node --check tests/p1_4_security_stability.test.mjs
+          node --check tests/p1_4_postgres.integration.mjs
+          node --test tests/p1_4_security_stability.test.mjs
+          node --test tests/*.test.mjs
+
+      - name: 7. Ejecutar pruebas de integración PostgreSQL P1.1
+        run: |
+          JWT_SECRET="$(openssl rand -hex 32)"
+          echo "::add-mask::$JWT_SECRET"
+          export JWT_SECRET
+          export NODE_ENV=production
+          export PORT=4000
+          export DATABASE_URL="postgres://${PGUSER}:${PGPASSWORD}@${PGHOST}:${PGPORT}/${PGDATABASE}"
+          export DIRECT_DATABASE_URL="$DATABASE_URL"
+
+          node backend/dist/index.js > /tmp/backend_p11.log 2>&1 &
+          BACKEND_PID=$!
+          trap "kill $BACKEND_PID 2>/dev/null || true" EXIT
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:4000/health >/dev/null 2>&1; then
+              echo "Backend saludable para P1.1 en intento $i"
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:4000/health
+
+          P11_INTEGRATION_URL=http://127.0.0.1:4000 node --test tests/p1_1_postgres.integration.mjs
+          kill "$BACKEND_PID" 2>/dev/null || true
+          wait "$BACKEND_PID" 2>/dev/null || true
+
+      - name: 8-12. Ejecutar pruebas reales P1.4 (concurrencia, idempotencia, rollback HTTP, login atómico y synced_by)
+        run: |
+          psql -v ON_ERROR_STOP=1 -d postgres -c "DROP DATABASE IF EXISTS mi_almacen_pos;"
+          psql -v ON_ERROR_STOP=1 -d postgres -c "CREATE DATABASE mi_almacen_pos OWNER pos_admin;"
+          psql -v ON_ERROR_STOP=1 -f backend/db/init.sql
+          for mig in backend/db/migrations/*.sql; do
+            psql -v ON_ERROR_STOP=1 -f "$mig"
+          done
+
+          JWT_SECRET="$(openssl rand -hex 32)"
+          echo "::add-mask::$JWT_SECRET"
+          export JWT_SECRET
+          export NODE_ENV=production
+          export PORT=4000
+          export DATABASE_URL="postgres://${PGUSER}:${PGPASSWORD}@${PGHOST}:${PGPORT}/${PGDATABASE}"
+          export DIRECT_DATABASE_URL="$DATABASE_URL"
+
+          node backend/dist/index.js > /tmp/backend_p14.log 2>&1 &
+          BACKEND_PID=$!
+          trap "kill $BACKEND_PID 2>/dev/null || true" EXIT
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:4000/health >/dev/null 2>&1; then
+              echo "Backend saludable para P1.4 en intento $i"
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:4000/health
+
+          P14_INTEGRATION_URL=http://127.0.0.1:4000 node --test tests/p1_4_postgres.integration.mjs
+
+      - name: Publicar resumen de validación P1.4
+        if: always()
+        run: |
+          {
+            echo "## Validación Real P1.4 + PostgreSQL 16"
+            echo "- Estado del job: ${{ job.status }}"
+            echo "- Base de datos: \`mi_almacen_pos\` (PostgreSQL 16 service container)"
+            echo "- Node.js: 24"
+            echo "- Migración 008 sobre esquema histórico: ${HIST_MIGRATION_STATUS:-fallida_o_no_ejecutada}"
+            echo "- Si el estado no es \`success\`, revisar las etapas fallidas arriba para identificar qué validaciones no pudieron completarse."
+          } >> "$GITHUB_STEP_SUMMARY"
