@@ -140,6 +140,35 @@ export async function verifyPinWebCrypto(plainPin: string, storedHash: string, s
   return timingSafeEqualHex(hash, storedHash);
 }
 
+let localPinWriteQueue: Promise<void> = Promise.resolve();
+
+function serializeLocalPinWrite<T>(task: () => Promise<T>): Promise<T> {
+  const run = localPinWriteQueue.then(task, task);
+  localPinWriteQueue = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
+}
+
+export async function assertUniqueLocalPin(plainPin: string, excludeUserId?: string): Promise<void> {
+  const cleanPin = plainPin.trim();
+  if (!cleanPin) return;
+  const allUsers = await idbGetAll<LegacyUserRecord>('users');
+  for (const user of allUsers) {
+    if (excludeUserId && user.id === excludeUserId) continue;
+    if (typeof user.pin === 'string' && user.pin.trim() === cleanPin) {
+      throw new Error('Ese PIN ya está asignado a otro operador.');
+    }
+    if (user.pin_hash && user.pin_salt) {
+      const matches = await verifyPinWebCrypto(cleanPin, user.pin_hash, user.pin_salt);
+      if (matches) {
+        throw new Error('Ese PIN ya está asignado a otro operador.');
+      }
+    }
+  }
+}
+
 export function sanitizeUserProfile(u: LegacyUserRecord): SafeUserProfile {
   return {
     id: u.id,
@@ -352,26 +381,29 @@ export async function setupInitialAdminPin(
   newPin: string,
   actor?: LocalActorContext
 ): Promise<SafeUserProfile> {
-  const actorUser = await resolveActor(actor);
-  if (actorUser.role !== 'admin' || actorUser.id !== adminUserId) {
-    throw new Error('Solo el Administrador Principal activo puede completar la configuración inicial de su PIN.');
-  }
+  return serializeLocalPinWrite(async () => {
+    const actorUser = await resolveActor(actor);
+    if (actorUser.role !== 'admin' || actorUser.id !== adminUserId) {
+      throw new Error('Solo el Administrador Principal activo puede completar la configuración inicial de su PIN.');
+    }
 
-  const target = await idbGet<LegacyUserRecord>('users', adminUserId);
-  if (!target || !target.active || target.role !== 'admin') {
-    throw new Error('Administrador no encontrado o inactivo.');
-  }
+    const target = await idbGet<LegacyUserRecord>('users', adminUserId);
+    if (!target || !target.active || target.role !== 'admin') {
+      throw new Error('Administrador no encontrado o inactivo.');
+    }
 
-  if (target.pin_hash || target.has_pin) {
-    throw new Error('Esta cuenta ya tiene un PIN configurado. Usá el cambio de PIN verificando el PIN actual.');
-  }
+    if (target.pin_hash || target.has_pin) {
+      throw new Error('Esta cuenta ya tiene un PIN configurado. Usá el cambio de PIN verificando el PIN actual.');
+    }
 
-  const pinCheck = validateLocalPinFormat(newPin);
-  if (!pinCheck.valid) {
-    throw new Error(pinCheck.error || 'El PIN debe contener entre 4 y 6 dígitos numéricos.');
-  }
+    const pinCheck = validateLocalPinFormat(newPin);
+    if (!pinCheck.valid) {
+      throw new Error(pinCheck.error || 'El PIN debe contener entre 4 y 6 dígitos numéricos.');
+    }
 
-  const derived = await hashPinWebCrypto(pinCheck.clean);
+    await assertUniqueLocalPin(pinCheck.clean, adminUserId);
+
+    const derived = await hashPinWebCrypto(pinCheck.clean);
   const updated: UserProfile = {
     ...target,
     has_pin: true,
@@ -382,15 +414,16 @@ export async function setupInitialAdminPin(
   };
   await idbPut('users', updated);
 
-  await addAuditLog(
-    'ADMIN_PIN_INICIAL_CONFIGURADO',
-    'user',
-    updated.id,
-    { email: updated.email, role: updated.role },
-    actorUser.full_name
-  ).catch(() => {});
+    await addAuditLog(
+      'ADMIN_PIN_INICIAL_CONFIGURADO',
+      'user',
+      updated.id,
+      { email: updated.email, role: updated.role },
+      actorUser.full_name
+    ).catch(() => {});
 
-  return sanitizeUserProfile(updated);
+    return sanitizeUserProfile(updated);
+  });
 }
 
 export async function createLocalEmployee(
@@ -400,29 +433,31 @@ export async function createLocalEmployee(
   plainPin = '',
   actor?: LocalActorContext
 ): Promise<SafeUserProfile> {
-  const actorUser = await resolveActor(actor);
-  const actorPerms = getPermissionsForRole(actorUser.role);
-  if (!actorPerms.canManageSettings) {
-    throw new Error('No tenés permisos para crear operadores.');
-  }
-
-  const cleanName = fullName.trim();
-  if (!cleanName) {
-    throw new Error('El nombre completo del operador es obligatorio.');
-  }
-
-  const cleanPin = plainPin.trim();
-  let pin_hash: string | undefined;
-  let pin_salt: string | undefined;
-  if (cleanPin.length > 0) {
-    const pinCheck = validateLocalPinFormat(cleanPin);
-    if (!pinCheck.valid) {
-      throw new Error(pinCheck.error || 'El PIN debe contener entre 4 y 6 dígitos numéricos.');
+  return serializeLocalPinWrite(async () => {
+    const actorUser = await resolveActor(actor);
+    const actorPerms = getPermissionsForRole(actorUser.role);
+    if (!actorPerms.canManageSettings) {
+      throw new Error('No tenés permisos para crear operadores.');
     }
-    const derived = await hashPinWebCrypto(pinCheck.clean);
-    pin_hash = derived.hash;
-    pin_salt = derived.salt;
-  }
+
+    const cleanName = fullName.trim();
+    if (!cleanName) {
+      throw new Error('El nombre completo del operador es obligatorio.');
+    }
+
+    const cleanPin = plainPin.trim();
+    let pin_hash: string | undefined;
+    let pin_salt: string | undefined;
+    if (cleanPin.length > 0) {
+      const pinCheck = validateLocalPinFormat(cleanPin);
+      if (!pinCheck.valid) {
+        throw new Error(pinCheck.error || 'El PIN debe contener entre 4 y 6 dígitos numéricos.');
+      }
+      await assertUniqueLocalPin(pinCheck.clean);
+      const derived = await hashPinWebCrypto(pinCheck.clean);
+      pin_hash = derived.hash;
+      pin_salt = derived.salt;
+    }
 
   const safeRole: UserRole = isValidUserRole(role) ? role : 'cajero';
   const user: UserProfile = {
@@ -439,15 +474,16 @@ export async function createLocalEmployee(
   };
   await idbPut('users', user);
 
-  await addAuditLog(
-    'OPERADOR_CREADO',
-    'user',
-    user.id,
-    { email: user.email, role: user.role, has_pin: user.has_pin },
-    actorUser.full_name
-  ).catch(() => {});
+    await addAuditLog(
+      'OPERADOR_CREADO',
+      'user',
+      user.id,
+      { email: user.email, role: user.role, has_pin: user.has_pin },
+      actorUser.full_name
+    ).catch(() => {});
 
-  return sanitizeUserProfile(user);
+    return sanitizeUserProfile(user);
+  });
 }
 
 export async function updateLocalUser(
@@ -460,7 +496,8 @@ export async function updateLocalUser(
     actor?: LocalActorContext;
   }
 ): Promise<SafeUserProfile> {
-  const actorUser = await resolveActor(options?.actor);
+  return serializeLocalPinWrite(async () => {
+    const actorUser = await resolveActor(options?.actor);
   const actorPerms = getPermissionsForRole(actorUser.role);
   const canManage = actorPerms.canManageSettings;
 
@@ -538,6 +575,7 @@ export async function updateLocalUser(
       if (!pinCheck.valid) {
         throw new Error(pinCheck.error || 'El PIN debe contener entre 4 y 6 dígitos numéricos.');
       }
+      await assertUniqueLocalPin(pinCheck.clean, existing.id);
       const derived = await hashPinWebCrypto(pinCheck.clean);
       pin_hash = derived.hash;
       pin_salt = derived.salt;
@@ -599,17 +637,18 @@ export async function updateLocalUser(
       actorUser.full_name
     ).catch(() => {});
   }
-  if (options?.unlockPin && canManage && (wasLocked || (existing.failed_pin_attempts || 0) > 0)) {
-    await addAuditLog(
-      'OPERADOR_DESBLOQUEADO',
-      'user',
-      clean.id,
-      { email: clean.email },
-      actorUser.full_name
-    ).catch(() => {});
-  }
+    if (options?.unlockPin && canManage && (wasLocked || (existing.failed_pin_attempts || 0) > 0)) {
+      await addAuditLog(
+        'OPERADOR_DESBLOQUEADO',
+        'user',
+        clean.id,
+        { email: clean.email },
+        actorUser.full_name
+      ).catch(() => {});
+    }
 
-  return sanitizeUserProfile(clean);
+    return sanitizeUserProfile(clean);
+  });
 }
 
 export async function signInWithSupabase(email: string, password: string): Promise<SafeUserProfile> {

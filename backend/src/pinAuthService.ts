@@ -3,6 +3,7 @@ import { ADMIN_VALID_ROLES, validatePinFormat } from './adminService.js';
 
 export const DEFAULT_MAX_PIN_ATTEMPTS = 5;
 export const DEFAULT_PIN_LOCK_WINDOW_MS = 5 * 60 * 1000;
+export const PIN_UNIQUENESS_ADVISORY_LOCK_KEY = 918273645;
 
 export interface PinAuthUserRow {
   id: string;
@@ -24,12 +25,69 @@ export interface PinAuthDeps {
   lockWindowMs?: number;
 }
 
+export interface PinQueryClient {
+  query: (sql: string, params?: unknown[]) => Promise<{ rows: Record<string, unknown>[] }>;
+}
+
+export interface PinPoolClient extends PinQueryClient {
+  release: () => void;
+}
+
 export interface PinAuthResult {
   ok: boolean;
   status: number;
   error?: string;
   user?: AuthUser;
   lockedNow?: boolean;
+}
+
+export async function isPinInUseByAnotherUser(
+  deps: {
+    query: (sql: string, params?: unknown[]) => Promise<{ rows: Record<string, unknown>[] }>;
+    verifySecret: (plain: string, stored: string | null) => Promise<boolean>;
+  },
+  plainPin: string,
+  excludeUserId?: string
+): Promise<boolean> {
+  const cleanPin = String(plainPin ?? '').trim();
+  if (!cleanPin) return false;
+
+  const { rows } = excludeUserId
+    ? await deps.query(
+        'SELECT id, pin_hash FROM perfiles_usuario WHERE pin_hash IS NOT NULL AND id <> $1',
+        [excludeUserId]
+      )
+    : await deps.query(
+        'SELECT id, pin_hash FROM perfiles_usuario WHERE pin_hash IS NOT NULL'
+      );
+
+  for (const row of rows) {
+    const storedHash = typeof row.pin_hash === 'string' ? row.pin_hash : null;
+    if (!storedHash) continue;
+    if (await deps.verifySecret(cleanPin, storedHash)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export async function withPinUniquenessTransaction<T>(
+  connect: () => Promise<PinPoolClient>,
+  fn: (client: PinQueryClient) => Promise<T>
+): Promise<T> {
+  const client = await connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock($1)', [PIN_UNIQUENESS_ADVISORY_LOCK_KEY]);
+    const result = await fn(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 export async function authenticateUserByPin(

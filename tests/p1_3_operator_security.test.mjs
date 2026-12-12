@@ -81,7 +81,7 @@ export const supabase = null;
   let posCalcSrc = fs
     .readFileSync(path.join(ROOT, 'src/utils/posCalculations.ts'), 'utf8')
     .replace(/import\s+\{[\s\S]*?\}\s+from\s+'\.\.\/types';\n?/g, '')
-    .replace(/export interface \w+\s*\{[\s\S]*?\n\}/g, '')
+    .replace(/export interface \w+(?:\s+extends\s+\w+)?\s*\{[\s\S]*?\n\}/g, '')
     .replace(/export function (\w+)\(([^)]*)\):\s*[^{]+\{/g, (_, fn, args) => {
       const cleanArgs = args
         .replace(/:\s*\{[\s\S]*?\}/g, '')
@@ -202,6 +202,9 @@ export async function addAuditLog(action, entityType, entityId, details, userNam
     .replace(/function generateSaltHex\(\)\s*\{/g, 'function generateSaltHex() {')
     .replace(/export async function hashPinWebCrypto\([^)]*\):\s*Promise<[^>]+>\s*\{/g, 'export async function hashPinWebCrypto(plainPin, saltHex) {')
     .replace(/export async function verifyPinWebCrypto\([^)]*\):\s*Promise<[^>]+>\s*\{/g, 'export async function verifyPinWebCrypto(plainPin, storedHash, saltHex) {')
+    .replace(/let localPinWriteQueue:\s*Promise<void>\s*=/g, 'let localPinWriteQueue =')
+    .replace(/function serializeLocalPinWrite<T>\(task:\s*\(\)\s*=>\s*Promise<T>\):\s*Promise<T>\s*\{/g, 'function serializeLocalPinWrite(task) {')
+    .replace(/export async function assertUniqueLocalPin\([^)]*\):\s*Promise<void>\s*\{/g, 'export async function assertUniqueLocalPin(plainPin, excludeUserId) {')
     .replace(/export function sanitizeUserProfile\([^)]*\)\s*\{/g, 'export function sanitizeUserProfile(u) {')
     .replace(/async function resolveActor\([\s\S]*?\):\s*Promise<\{[\s\S]*?\}>\s*\{/g, 'async function resolveActor(explicitActor) {')
     .replace(/async function migrateLegacyPins\([^)]*\):\s*Promise<[^>]+>\s*\{/g, 'async function migrateLegacyPins(users) {')
@@ -250,7 +253,9 @@ export async function addAuditLog(action, entityType, entityId, details, userNam
     .readFileSync(path.join(ROOT, 'backend/src/pinAuthService.ts'), 'utf8')
     .replace(/import\s+\{[^}]*\}\s+from\s+'\.\/auth\.js';\n?/g, '')
     .replace("'./adminService.js'", "'./.tmp_p1_3_adminService.mjs'")
-    .replace(/export interface \w+\s*\{[\s\S]*?\n\}/g, '')
+    .replace(/export interface \w+(?:\s+extends\s+\w+)?\s*\{[\s\S]*?\n\}/g, '')
+    .replace(/export async function isPinInUseByAnotherUser\([\s\S]*?\):\s*Promise<boolean>\s*\{/g, 'export async function isPinInUseByAnotherUser(deps, plainPin, excludeUserId) {')
+    .replace(/export async function withPinUniquenessTransaction<T>\([\s\S]*?\):\s*Promise<T>\s*\{/g, 'export async function withPinUniquenessTransaction(connect, fn) {')
     .replace(/export async function authenticateUserByPin\([\s\S]*?\):\s*Promise<PinAuthResult>\s*\{/g, 'export async function authenticateUserByPin(deps, payload) {')
     .replace(/as\s+PinAuthUserRow\s*\|\s*undefined/g, '')
     .replace(/as\s+PosRole/g, '')
@@ -670,4 +675,247 @@ test('19: AuditLog acepta la categoría user y registra eventos de gestión de o
   assert.ok(userLogs.some((l) => l.action === 'OPERADOR_CREADO'));
   assert.ok(userLogs.some((l) => l.action === 'OPERADOR_ROL_ACTUALIZADO'));
   assert.ok(userLogs.some((l) => l.action === 'OPERADOR_ESTADO_ACTUALIZADO'));
+});
+
+test('20: Modo local impide PIN duplicado al crear, editar, cambiar PIN propio o en setup inicial y permite conservar el propio', async () => {
+  const { admin, cajero } = await seedLocalAdminAndCashier(); // cajero tiene PIN '2468'
+
+  // 1. Setup inicial del admin rechaza el PIN ya usado por el cajero ('2468')
+  await assert.rejects(
+    () => auth.setupInitialAdminPin(admin.id, '2468', admin),
+    /ya está asignado a otro operador/i
+  );
+
+  // Setup inicial con PIN diferente sí se permite
+  const adminWithPin = await auth.setupInitialAdminPin(admin.id, '9988', admin);
+  assert.equal(adminWithPin.has_pin, true);
+
+  // 2. Crear nuevo empleado con PIN ya usado por admin ('9988') o cajero ('2468') falla
+  await assert.rejects(
+    () => auth.createLocalEmployee('Pedro Dup', 'pedro@almacen.local', 'repositor', '2468', adminWithPin),
+    /ya está asignado a otro operador/i
+  );
+  await assert.rejects(
+    () => auth.createLocalEmployee('Pedro Dup', 'pedro@almacen.local', 'repositor', '9988', adminWithPin),
+    /ya está asignado a otro operador/i
+  );
+
+  // Crear con PIN diferente sí se permite
+  const repo = await auth.createLocalEmployee('Pedro Único', 'pedro@almacen.local', 'repositor', '3579', adminWithPin);
+  assert.equal(repo.has_pin, true);
+
+  // 3. Editar usuario intentando asignar PIN de otro operador falla
+  await assert.rejects(
+    () => auth.updateLocalUser(repo, { newPin: '2468', actor: adminWithPin }),
+    /ya está asignado a otro operador/i
+  );
+
+  // 4. Cambiar PIN propio intentando usar el PIN de otro usuario falla
+  await assert.rejects(
+    () => auth.updateLocalUser(cajero, { currentPin: '2468', newPin: '9988', actor: { id: cajero.id, role: 'cajero' } }),
+    /ya está asignado a otro operador/i
+  );
+
+  // 5. Conservar el propio PIN (sin modificar PIN al editar perfil, o reingresando el propio) está permitido
+  const editedKeepPin = await auth.updateLocalUser(
+    { ...cajero, full_name: 'Lucía Misma' },
+    { actor: adminWithPin }
+  );
+  assert.equal(editedKeepPin.has_pin, true);
+  const verifiedSamePin = await auth.verifyLocalUserPin(cajero.id, '2468');
+  assert.equal(verifiedSamePin.id, cajero.id);
+
+  const reappliedOwnPin = await auth.updateLocalUser(editedKeepPin, {
+    currentPin: '2468',
+    newPin: '2468',
+    actor: { id: cajero.id, role: 'cajero' },
+  });
+  assert.equal(reappliedOwnPin.has_pin, true);
+});
+
+test('21: Backend unicidad de PIN con advisory lock serializa solicitudes concurrentes y excluye al propio usuario', async () => {
+  async function hashScrypt(plain) {
+    const salt = crypto.randomBytes(16).toString('hex');
+    const derived = await scryptAsync(plain, salt, 64);
+    return `${salt}:${derived.toString('hex')}`;
+  }
+  async function verifyScrypt(plain, stored) {
+    if (!stored || !stored.includes(':')) return false;
+    const [salt, hash] = stored.split(':');
+    const derived = await scryptAsync(plain, salt, 64);
+    return crypto.timingSafeEqual(Buffer.from(hash, 'hex'), derived);
+  }
+
+  const pgUsers = [
+    { id: 'u-admin', email: 'admin@pos.ar', pin_hash: await hashScrypt('1122'), activo: true },
+    { id: 'u-cajero', email: 'cajero@pos.ar', pin_hash: await hashScrypt('3344'), activo: true },
+  ];
+
+  // Simular pg_advisory_xact_lock en memoria para probar concurrencia real entre promesas
+  let lockTail = Promise.resolve();
+  let lockHolderRelease = null;
+
+  async function connectMock() {
+    let txRowsSnapshot = null;
+    let released = false;
+    return {
+      async query(sql, params = []) {
+        if (sql === 'BEGIN') {
+          txRowsSnapshot = pgUsers.map((u) => ({ ...u }));
+          return { rows: [] };
+        }
+        if (sql.includes('pg_advisory_xact_lock')) {
+          let releaseFn;
+          const prev = lockTail;
+          lockTail = new Promise((res) => {
+            releaseFn = res;
+          });
+          await prev;
+          lockHolderRelease = releaseFn;
+          // Refrescar snapshot tras adquirir el lock (simula READ COMMITTED después de COMMIT previo)
+          txRowsSnapshot = pgUsers.map((u) => ({ ...u }));
+          return { rows: [] };
+        }
+        if (sql === 'COMMIT') {
+          if (txRowsSnapshot) {
+            pgUsers.length = 0;
+            pgUsers.push(...txRowsSnapshot);
+          }
+          if (lockHolderRelease) {
+            const fn = lockHolderRelease;
+            lockHolderRelease = null;
+            fn();
+          }
+          return { rows: [] };
+        }
+        if (sql === 'ROLLBACK') {
+          txRowsSnapshot = null;
+          if (lockHolderRelease) {
+            const fn = lockHolderRelease;
+            lockHolderRelease = null;
+            fn();
+          }
+          return { rows: [] };
+        }
+        if (sql.includes('SELECT id, pin_hash FROM perfiles_usuario WHERE pin_hash IS NOT NULL AND id <> $1')) {
+          const list = (txRowsSnapshot || pgUsers).filter((u) => u.pin_hash && u.id !== params[0]);
+          return { rows: list.map((u) => ({ id: u.id, pin_hash: u.pin_hash })) };
+        }
+        if (sql.includes('SELECT id, pin_hash FROM perfiles_usuario WHERE pin_hash IS NOT NULL')) {
+          const list = (txRowsSnapshot || pgUsers).filter((u) => u.pin_hash);
+          return { rows: list.map((u) => ({ id: u.id, pin_hash: u.pin_hash })) };
+        }
+        if (sql.startsWith('INSERT INTO perfiles_usuario')) {
+          txRowsSnapshot.push({ id: params[0], email: params[1], pin_hash: params[2], activo: true });
+          return { rows: [] };
+        }
+        if (sql.startsWith('UPDATE perfiles_usuario SET pin_hash = $1')) {
+          const u = txRowsSnapshot.find((r) => r.id === params[1]);
+          if (u) u.pin_hash = params[0];
+          return { rows: [] };
+        }
+        return { rows: [] };
+      },
+      release() {
+        released = true;
+        void released;
+      },
+    };
+  }
+
+  // 1. Excluir al propio usuario permite conservar/reaplicar su propio PIN, pero rechaza el de otro
+  const ownDup = await pinAuth.isPinInUseByAnotherUser(
+    { query: async (s, p) => (await connectMock()).query(s, p), verifySecret: verifyScrypt },
+    '3344',
+    'u-cajero'
+  );
+  assert.equal(ownDup, false);
+
+  const otherDup = await pinAuth.isPinInUseByAnotherUser(
+    { query: async (s, p) => (await connectMock()).query(s, p), verifySecret: verifyScrypt },
+    '1122',
+    'u-cajero'
+  );
+  assert.equal(otherDup, true);
+
+  // 2. Dos solicitudes concurrentes intentando asignar el mismo PIN '7788'
+  async function tryAssignUserPin(userId, email, pin) {
+    return pinAuth.withPinUniquenessTransaction(connectMock, async (client) => {
+      const dup = await pinAuth.isPinInUseByAnotherUser(
+        { query: (s, p) => client.query(s, p), verifySecret: verifyScrypt },
+        pin,
+        userId
+      );
+      if (dup) {
+        return { status: 409, error: 'Ese PIN ya está asignado a otro operador.' };
+      }
+      const hashed = await hashScrypt(pin);
+      await client.query('INSERT INTO perfiles_usuario (id, email, pin_hash) VALUES ($1, $2, $3)', [
+        userId,
+        email,
+        hashed,
+      ]);
+      return { status: 201, userId };
+    });
+  }
+
+  const [res1, res2] = await Promise.all([
+    tryAssignUserPin('u-concurrent-1', 'c1@pos.ar', '7788'),
+    tryAssignUserPin('u-concurrent-2', 'c2@pos.ar', '7788'),
+  ]);
+
+  const statuses = [res1.status, res2.status].sort();
+  assert.deepEqual(statuses, [201, 409]);
+
+  const errorMsg = (res1.error || res2.error || '');
+  assert.equal(errorMsg.includes('7788'), false, 'El error nunca debe revelar el PIN');
+  assert.equal(errorMsg.includes(':'), false, 'El error nunca debe revelar hashes');
+
+  // 3. Verificar contrato en backend/src/routes.ts para las 4 rutas críticas
+  const routesSrc = fs.readFileSync(path.join(ROOT, 'backend/src/routes.ts'), 'utf8');
+  assert.match(routesSrc, /withPinUniquenessTransaction/);
+  assert.match(routesSrc, /isPinInUseByAnotherUser/);
+  assert.equal((routesSrc.match(/isPinInUseByAnotherUser\(/g) || []).length >= 4, true);
+});
+
+test('22: Política unificada de clear_pin impide quitar PIN a admin/encargado protegido en local y backend, pero permite en cajero y cambiar PIN', async () => {
+  const { admin, cajero } = await seedLocalAdminAndCashier();
+  const admin1 = await auth.setupInitialAdminPin(admin.id, '5566', admin);
+  const admin2 = await auth.createLocalEmployee('Admin Dos', 'admin2@almacen.local', 'admin', '6677', admin1);
+  const encargado = await auth.createLocalEmployee('Encargado Uno', 'enc@almacen.local', 'encargado', '7788', admin1);
+
+  // 1. Admin no puede quitar PIN de otro admin protegido en modo local
+  await assert.rejects(
+    () => auth.updateLocalUser(admin2, { clearPin: true, actor: admin1 }),
+    /cuentas administrativas con PIN configurado no pueden quedar sin PIN/i
+  );
+
+  // 2. Admin no puede quitar PIN de un encargado protegido en modo local
+  await assert.rejects(
+    () => auth.updateLocalUser(encargado, { clearPin: true, actor: admin1 }),
+    /cuentas administrativas con PIN configurado no pueden quedar sin PIN/i
+  );
+
+  // 3. Usuario no protegido (cajero) conserva eliminación de PIN por admin y cambio normal sigue funcionando
+  const cajeroCleared = await auth.updateLocalUser(cajero, { clearPin: true, actor: admin1 });
+  assert.equal(cajeroCleared.has_pin, false);
+
+  const admin2Changed = await auth.updateLocalUser(admin2, { newPin: '8899', actor: admin1 });
+  assert.equal(admin2Changed.has_pin, true);
+  const encChanged = await auth.updateLocalUser(encargado, { newPin: '9900', actor: admin1 });
+  assert.equal(encChanged.has_pin, true);
+
+  // 4. Verificación de política equivalente en backend/src/routes.ts (PATCH /studio/users/:id)
+  const routesSrc = fs.readFileSync(path.join(ROOT, 'backend/src/routes.ts'), 'utf8');
+  const patchIdx = routesSrc.indexOf("router.patch('/studio/users/:id'");
+  assert.notEqual(patchIdx, -1, 'Debe existir PATCH /studio/users/:id');
+  const patchSection = routesSrc.slice(patchIdx, patchIdx + 4500);
+  assert.match(
+    patchSection,
+    /if\s*\(body\.clear_pin\s*===\s*true\)\s*\{\s*if\s*\(\(nextRole\s*===\s*'admin'\s*\|\|\s*nextRole\s*===\s*'encargado'\)\s*&&\s*target\.pin_hash\)/
+  );
+  assert.match(
+    patchSection,
+    /Las cuentas administrativas con PIN configurado no pueden quedar sin PIN; asigná un PIN nuevo en su lugar\./
+  );
 });
