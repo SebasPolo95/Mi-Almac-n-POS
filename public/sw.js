@@ -1,4 +1,4 @@
-const CACHE_NAME = 'nexora-pos-v5';
+const CACHE_NAME = 'gaevo-pos-v6';
 
 const ESSENTIAL_SHELL = [
   './',
@@ -16,7 +16,7 @@ const OPTIONAL_ASSETS = [
   './icon-192.svg',
   './icon-512.svg',
   './icon-monochrome.svg',
-  './brand/nexora-symbol.svg',
+  './brand/gaevo-icono-app.png',
 ];
 
 async function extractViteBundleAssets(cache) {

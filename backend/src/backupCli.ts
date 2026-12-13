@@ -7,11 +7,11 @@ async function main() {
       ejecutadoPor: 'cron_automatico',
     });
     console.log(
-      `[NEXORA BACKUP] OK archivo=${result.archivo} bytes=${result.tamano_bytes} sha256=${result.sha256} ubicacion=${result.ubicacion}`
+      `[GAEVO BACKUP] OK archivo=${result.archivo} bytes=${result.tamano_bytes} sha256=${result.sha256} ubicacion=${result.ubicacion}`
     );
     process.exit(0);
   } catch (err) {
-    console.error(`[NEXORA BACKUP] ERROR: ${sanitizeErrorMessage(err)}`);
+    console.error(`[GAEVO BACKUP] ERROR: ${sanitizeErrorMessage(err)}`);
     process.exit(1);
   }
 }

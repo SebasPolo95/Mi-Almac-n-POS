@@ -36,8 +36,8 @@ const MainRouter: React.FC = () => {
           color: 'var(--text)',
         }}
       >
-        <img src={`${import.meta.env.BASE_URL}brand/nexora-symbol.svg`} alt="NEXORA POS" style={{ width: 56, height: 56, borderRadius: 14 }} />
-        <div style={{ fontWeight: 800, fontSize: '1.15rem', letterSpacing: '0.03em' }}>NEXORA POS</div>
+        <img src={`${import.meta.env.BASE_URL}brand/gaevo-icono-app.png`} alt="GAEVO POS" style={{ width: 56, height: 56, borderRadius: 14 }} />
+        <div style={{ fontWeight: 800, fontSize: '1.15rem', letterSpacing: '0.03em' }}>GAEVO POS</div>
         <div style={{ fontSize: '0.88rem', color: 'var(--text-muted)' }}>
           Tu comercio, más simple — Cargando...
         </div>

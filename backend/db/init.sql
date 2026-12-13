@@ -1,5 +1,5 @@
 -- ============================================================================
--- NEXORA POS - BACKEND AUTOALOJADO (PostgreSQL 16)
+-- GAEVO POS - BACKEND AUTOALOJADO (PostgreSQL 16)
 -- Esquema completo con sucursales, cajas, PIN rápido, triggers y LISTEN/NOTIFY
 -- ============================================================================
 

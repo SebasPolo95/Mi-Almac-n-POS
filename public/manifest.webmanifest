@@ -1,13 +1,13 @@
 {
-  "name": "NEXORA POS",
-  "short_name": "NEXORA POS",
+  "name": "GAEVO POS",
+  "short_name": "GAEVO POS",
   "description": "Tu comercio, más simple. Sistema profesional de Punto de Venta, Stock y Caja offline-first.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
   "orientation": "any",
-  "background_color": "#0b1f3a",
-  "theme_color": "#0b1f3a",
+  "background_color": "#011337",
+  "theme_color": "#011337",
   "lang": "es-AR",
   "icons": [
     {

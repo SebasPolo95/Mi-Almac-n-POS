@@ -40,7 +40,7 @@
   },
   "build": {
     "appId": "ar.mialmacen.pos",
-    "productName": "NEXORA POS",
+    "productName": "GAEVO POS",
     "directories": {
       "output": "release"
     },

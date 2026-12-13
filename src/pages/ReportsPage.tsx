@@ -423,7 +423,7 @@ export const ReportsPage: React.FC = () => {
       <div id="printable-report" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.85rem', color: 'var(--text-muted)' }}>
           <span>
-            <strong>{settings?.store_name || 'NEXORA POS'}</strong> — Período: {fromDate} al {toDate}
+            <strong>{settings?.store_name || 'GAEVO POS'}</strong> — Período: {fromDate} al {toDate}
           </span>
           <span>
             Sincronizadas: <strong>{salesReport.syncedOperations}</strong> | Pendientes offline:{' '}

@@ -86,7 +86,7 @@ export interface TicketHeaderData {
  * omitiendo campos opcionales vacíos para no imprimir etiquetas ni espacios innecesarios.
  */
 export function buildTicketHeaderData(settings?: Partial<StoreSettings> | null): TicketHeaderData {
-  const storeName = String(settings?.store_name ?? '').trim() || 'NEXORA POS';
+  const storeName = String(settings?.store_name ?? '').trim() || 'GAEVO POS';
   const address = String(settings?.address ?? '').trim();
   const phone = String(settings?.phone ?? '').trim();
   const cuit = String(settings?.cuit_internal ?? '').trim();

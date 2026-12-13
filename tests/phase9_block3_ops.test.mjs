@@ -33,7 +33,7 @@ test('3. Service Worker sw.js: sintaxis válida, exclusión de /api/ y /realtime
   const swPath = path.join(ROOT, 'public/sw.js');
   execFileSync(process.execPath, ['--check', swPath], { stdio: 'pipe' });
   const swSrc = fs.readFileSync(swPath, 'utf8');
-  assert.match(swSrc, /const CACHE_NAME = 'nexora-pos-v5';/);
+  assert.match(swSrc, /const CACHE_NAME = 'gaevo-pos-v6';/);
   assert.match(swSrc, /url\.pathname\.startsWith\('\/api\/'\)/);
   assert.match(swSrc, /url\.pathname\.startsWith\('\/realtime'\)/);
   assert.match(swSrc, /url\.pathname === '\/health'/);

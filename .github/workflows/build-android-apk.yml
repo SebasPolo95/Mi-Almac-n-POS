@@ -1,4 +1,4 @@
-name: Compilar APK Android - NEXORA POS
+name: Compilar APK Android - GAEVO POS
 
 on:
   workflow_dispatch:
@@ -33,14 +33,68 @@ jobs:
           npx cap add android || true
           npx cap sync android
 
-      - name: Compilar APK Debug
-        working-directory: android
+      - name: Inyectar íconos de GAEVO POS en Android
         run: |
-          chmod +x gradlew
-          ./gradlew assembleDebug
+          if ! command -v convert >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y imagemagick
+          fi
+          RES_DIR="android/app/src/main/res"
+          mkdir -p "$RES_DIR/values"
+          cat << 'XML' > "$RES_DIR/values/ic_launcher_background.xml"
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="ic_launcher_background">#011337</color>
+          </resources>
+          XML
 
-      - name: Subir APK listo para descargar
+          generate_density() {
+            local density="$1"
+            local legacy_px="$2"
+            local fg_px="$3"
+            local dir="$RES_DIR/mipmap-$density"
+            mkdir -p "$dir"
+            convert public/brand/gaevo-icono-app.png -resize "${legacy_px}x${legacy_px}" "$dir/ic_launcher.png"
+            convert public/brand/gaevo-icono-app.png -resize "${legacy_px}x${legacy_px}" "$dir/ic_launcher_round.png"
+            convert public/icon-maskable-512.png -resize "${fg_px}x${fg_px}" "$dir/ic_launcher_foreground.png"
+          }
+
+          generate_density mdpi 48 108
+          generate_density hdpi 72 162
+          generate_density xhdpi 96 216
+          generate_density xxhdpi 144 324
+          generate_density xxxhdpi 192 432
+
+      - name: Compilar y firmar APK Release
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleRelease
+          cd ..
+
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > /tmp/gaevo-release.jks
+          UNSIGNED_APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          ALIGNED_APK="/tmp/gaevo-aligned.apk"
+          SIGNED_APK="android/app/build/outputs/apk/release/GAEVO-POS.apk"
+
+          "$BUILD_TOOLS/zipalign" -p -f -v 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks /tmp/gaevo-release.jks \
+            --ks-pass "pass:$ANDROID_KEYSTORE_PASSWORD" \
+            --ks-key-alias "$ANDROID_KEY_ALIAS" \
+            --key-pass "pass:$ANDROID_KEY_PASSWORD" \
+            --out "$SIGNED_APK" \
+            "$ALIGNED_APK"
+          "$BUILD_TOOLS/apksigner" verify "$SIGNED_APK"
+          rm -f /tmp/gaevo-release.jks "$ALIGNED_APK"
+
+      - name: Subir APK Release listo para descargar
         uses: actions/upload-artifact@v4
         with:
-          name: nexora-pos-android-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: gaevo-pos-android-apk
+          path: android/app/build/outputs/apk/release/GAEVO-POS.apk

@@ -759,7 +759,7 @@ async function executeSyncQueue(options?: { forceFullPull?: boolean }): Promise<
                 const localCfg = await idbGet<StoreSettings>('settings', 'default');
                 await idbPut('settings', {
                   id: 'default',
-                  store_name: String(serverCfg.datos.store_name || localCfg?.store_name || 'NEXORA POS'),
+                  store_name: String(serverCfg.datos.store_name || localCfg?.store_name || 'GAEVO POS'),
                   address: String(serverCfg.datos.address ?? localCfg?.address ?? ''),
                   phone: String(serverCfg.datos.phone ?? localCfg?.phone ?? ''),
                   cuit_internal: String(serverCfg.datos.cuit_internal ?? localCfg?.cuit_internal ?? ''),
@@ -1152,7 +1152,7 @@ async function executeSyncQueue(options?: { forceFullPull?: boolean }): Promise<
             ) {
               await idbPut('settings', {
                 id: 'default',
-                store_name: String(remoteCfg.datos.store_name || localCfg?.store_name || 'NEXORA POS'),
+                store_name: String(remoteCfg.datos.store_name || localCfg?.store_name || 'GAEVO POS'),
                 address: String(remoteCfg.datos.address ?? localCfg?.address ?? ''),
                 phone: String(remoteCfg.datos.phone ?? localCfg?.phone ?? ''),
                 cuit_internal: String(remoteCfg.datos.cuit_internal ?? localCfg?.cuit_internal ?? ''),

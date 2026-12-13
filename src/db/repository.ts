@@ -35,7 +35,7 @@ import { idbGet, idbGetAll, idbPut } from './indexedDb';
 
 const DEFAULT_SETTINGS: StoreSettings = {
   id: 'default',
-  store_name: 'NEXORA POS',
+  store_name: 'GAEVO POS',
   address: '',
   phone: '',
   cuit_internal: '',

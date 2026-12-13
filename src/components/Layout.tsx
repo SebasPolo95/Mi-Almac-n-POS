@@ -101,7 +101,7 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
       (q.status as string) === 'error'
   ).length;
   const conflictCount = syncQueue.filter((q) => q.status === 'conflict').length;
-  const activeTitle = NAV_ITEMS.find((n) => n.id === page)?.label || 'NEXORA POS';
+  const activeTitle = NAV_ITEMS.find((n) => n.id === page)?.label || 'GAEVO POS';
 
   const primaryMobileItems = visibleNavItems.slice(0, 4);
   const primaryMobileIds = new Set(primaryMobileItems.map((i) => i.id));
@@ -116,9 +116,9 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
     <div className="app-shell">
       <aside className="sidebar no-print">
         <div className="sidebar-brand">
-          <img src={`${import.meta.env.BASE_URL}brand/nexora-symbol.svg`} alt="NEXORA POS" className="brand-mark" style={{ background: 'transparent', padding: 0 }} />
+          <img src={`${import.meta.env.BASE_URL}brand/gaevo-icono-app.png`} alt="GAEVO POS" className="brand-mark" style={{ background: 'transparent', padding: 0 }} />
           <div style={{ minWidth: 0 }}>
-            <h1>NEXORA POS</h1>
+            <h1>GAEVO POS</h1>
             <span>Tu comercio, más simple</span>
           </div>
         </div>
@@ -175,7 +175,7 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
           <div style={{ minWidth: 0 }}>
             <h2 className="topbar-title">{activeTitle}</h2>
             <div className="topbar-subtitle">
-              {settings?.store_name || 'NEXORA POS — Tu comercio, más simple'}
+              {settings?.store_name || 'GAEVO POS — Tu comercio, más simple'}
             </div>
           </div>
           <div className="topbar-status">
@@ -292,9 +292,9 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
           <div className="mobile-drawer" onClick={(e) => e.stopPropagation()}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                <img src={`${import.meta.env.BASE_URL}brand/nexora-symbol.svg`} alt="NEXORA POS" style={{ width: 32, height: 32, borderRadius: 8, flexShrink: 0 }} />
+                <img src={`${import.meta.env.BASE_URL}brand/gaevo-icono-app.png`} alt="GAEVO POS" style={{ width: 32, height: 32, borderRadius: 8, flexShrink: 0 }} />
                 <div>
-                  <div style={{ fontWeight: 800, fontSize: '0.95rem' }}>NEXORA POS</div>
+                  <div style={{ fontWeight: 800, fontSize: '0.95rem' }}>GAEVO POS</div>
                   <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Tu comercio, más simple</div>
                 </div>
               </div>

@@ -87,7 +87,7 @@ export const DashboardPage: React.FC = () => {
       <div className="card" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 14 }}>
         <div>
           <div style={{ fontSize: '0.8rem', fontWeight: 700, color: 'var(--cyan)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-            NEXORA POS — {settings?.store_name || 'Comercio'}
+            GAEVO POS — {settings?.store_name || 'Comercio'}
           </div>
           <h3 style={{ margin: '2px 0 0', fontSize: '1.15rem' }}>Resumen operativo del día</h3>
         </div>
