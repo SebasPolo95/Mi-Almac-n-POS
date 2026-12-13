@@ -119,47 +119,56 @@ jobs:
             ORDER BY table_name, column_name;
           "
 
-      - name: 5. Comprobar migración 008 sobre esquema histórico real (commit 868c6d8d8d50559dc0b6b6ea13c61dc04b2975f7)
+      - name: 5. Comprobar migración 008 sobre esquema histórico real anterior a P1.4
         run: |
-          HIST_COMMIT="868c6d8c8d50559dc0b6b6ea13c61dc04b2975f7"
-
-          if ! git cat-file -e "${HIST_COMMIT}^{commit}" 2>/dev/null; then
-            echo "Commit ${HIST_COMMIT} no presente tras checkout; intentando fetch explícito desde origin..."
-            git fetch --no-tags origin "${HIST_COMMIT}" || true
-          fi
-
-          if ! git cat-file -e "${HIST_COMMIT}^{commit}" 2>/dev/null; then
-            echo "ERROR: El commit histórico requerido ${HIST_COMMIT} no existe en el historial Git (is-shallow=$(git rev-parse --is-shallow-repository 2>/dev/null || echo unknown))."
-            exit 1
-          fi
-
-          if ! git cat-file -e "${HIST_COMMIT}:backend/db/init.sql" 2>/dev/null; then
-            echo "ERROR: backend/db/init.sql no existe en el commit ${HIST_COMMIT}."
-            exit 1
-          fi
-
-          git show "${HIST_COMMIT}:backend/db/init.sql" > /tmp/hist_init.sql
-
-          if grep -qE "failed_login_attempts|login_locked_until|synced_by" /tmp/hist_init.sql; then
-            echo "ERROR: El init.sql del commit ${HIST_COMMIT} ya contiene columnas P1.4."
-            exit 1
-          fi
-
-          HIST_MIGRATIONS=(
-            "backend/db/migrations/002_phase2_security_and_roles.sql"
-            "backend/db/migrations/003_phase3_sync_and_versions.sql"
-            "backend/db/migrations/004_phase4_pos_cash_registers.sql"
-            "backend/db/migrations/005_phase5_purchases_suppliers_customers.sql"
-            "backend/db/migrations/006_phase6_reports_audit_indexes.sql"
-            "backend/db/migrations/007_phase9_backups_and_admin.sql"
-          )
-
-          for mig in "${HIST_MIGRATIONS[@]}"; do
-            if ! git cat-file -e "${HIST_COMMIT}:${mig}" 2>/dev/null; then
-              echo "ERROR: Falta la migración histórica ${mig} en el commit ${HIST_COMMIT}."
-              exit 1
+          echo "Buscando en el historial Git real un commit previo a P1.4 con init.sql y migraciones 002-007..."
+          HIST_COMMIT=""
+          for c in $(git log --format=%H -- backend/db/init.sql); do
+            if git cat-file -e "${c}:backend/db/init.sql" 2>/dev/null \
+               && ! git show "${c}:backend/db/init.sql" | grep -qE "failed_login_attempts|login_locked_until|synced_by"; then
+              HAS_ALL_MIGS=true
+              for prefix in 002 003 004 005 006 007; do
+                if ! git ls-tree --name-only "$c" -- backend/db/migrations/ | grep -qE "/${prefix}_.*\.sql$"; then
+                  HAS_ALL_MIGS=false
+                  break
+                fi
+              done
+              if [ "$HAS_ALL_MIGS" = true ]; then
+                HIST_COMMIT="$c"
+                break
+              fi
             fi
           done
+
+          if [ -z "$HIST_COMMIT" ]; then
+            echo "ERROR: No se encontró ningún commit histórico en Git con init.sql previo a P1.4 y migraciones 002-007."
+            echo "is-shallow=$(git rev-parse --is-shallow-repository 2>/dev/null || echo unknown)"
+            git log -n 10 --oneline || true
+            exit 1
+          fi
+
+          if ! git cat-file -e "${HIST_COMMIT}^{commit}" 2>/dev/null; then
+            echo "ERROR: El objeto commit ${HIST_COMMIT} no existe."
+            exit 1
+          fi
+
+          echo "Commit histórico real verificado: ${HIST_COMMIT}"
+          git show "${HIST_COMMIT}:backend/db/init.sql" > /tmp/hist_init.sql
+
+          mapfile -t HIST_MIGRATIONS < <(
+            git ls-tree --name-only "$HIST_COMMIT" -- backend/db/migrations/ \
+              | grep -E '/00[2-7]_.*\.sql$' \
+              | sort
+          )
+
+          if [ "${#HIST_MIGRATIONS[@]}" -lt 6 ]; then
+            echo "ERROR: Se esperaban al menos 6 migraciones históricas (002-007) en ${HIST_COMMIT}, encontradas: ${#HIST_MIGRATIONS[@]}"
+            printf ' - %s\n' "${HIST_MIGRATIONS[@]}"
+            exit 1
+          fi
+
+          echo "Migraciones históricas exactas detectadas en ${HIST_COMMIT}:"
+          printf ' - %s\n' "${HIST_MIGRATIONS[@]}"
 
           psql -v ON_ERROR_STOP=1 -d postgres -c "DROP DATABASE IF EXISTS mi_almacen_pos_hist;"
           psql -v ON_ERROR_STOP=1 -d postgres -c "CREATE DATABASE mi_almacen_pos_hist OWNER pos_admin;"
