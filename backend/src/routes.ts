@@ -29,6 +29,7 @@ import {
   sanitizeUserRow,
   validatePasswordStrength,
   validatePinFormat,
+  validateStoreConfigInput,
 } from './adminService.js';
 import {
   authenticateUserByPin,
@@ -1632,17 +1633,75 @@ router.get('/configuracion', requireAuth, asyncHandler(async (_req, res) => {
 
 router.post('/configuracion', requireAuth, requireRoles('admin'), asyncHandler(async (req, res) => {
   const user = (req as Request & { user: AuthUser }).user;
+  const validation = validateStoreConfigInput(req.body || {});
+  if (!validation.valid) {
+    res.status(400).json({ error: validation.error });
+    return;
+  }
+
   const normalized = normalizeStoreConfigPayload(req.body || {});
-  const { rows } = await pool.query(
-    `INSERT INTO configuracion_comercio (id, datos, version, actualizado_en)
-     VALUES ('default', $1::jsonb, 1, now())
-     ON CONFLICT (id) DO UPDATE SET
-       datos = EXCLUDED.datos,
-       version = configuracion_comercio.version + 1,
-       actualizado_en = now()
-     RETURNING id, datos, version, actualizado_en`,
-    [JSON.stringify(normalized)]
-  );
+  const hasExpectedVersion =
+    req.body?.expected_version !== undefined &&
+    req.body?.expected_version !== null &&
+    Number.isFinite(Number(req.body.expected_version));
+  const expectedVersion = hasExpectedVersion ? Number(req.body.expected_version) : null;
+  const forceOverwrite = req.body?.force === true;
+
+  const client = await pool.connect();
+  let rows;
+  try {
+    await client.query('BEGIN');
+    const existingRes = await client.query(
+      `SELECT id, datos, version, actualizado_en
+       FROM configuracion_comercio
+       WHERE id = 'default'
+       FOR UPDATE`
+    );
+
+    if (existingRes.rows.length > 0 && !forceOverwrite) {
+      const existing = existingRes.rows[0];
+      if (expectedVersion !== null && expectedVersion !== Number(existing.version)) {
+        await client.query('ROLLBACK');
+        res.status(409).json({
+          error: 'Conflicto de versión: otra terminal actualizó los datos del comercio.',
+          code: 'CONFIG_VERSION_CONFLICT',
+          server_config: existing,
+        });
+        return;
+      }
+      if (expectedVersion === null && existing.actualizado_en && normalized.updated_at) {
+        const incomingMs = new Date(normalized.updated_at).getTime();
+        const existingMs = new Date(existing.actualizado_en).getTime();
+        if (Number.isFinite(incomingMs) && Number.isFinite(existingMs) && incomingMs < existingMs) {
+          await client.query('ROLLBACK');
+          res.status(409).json({
+            error: 'Conflicto de actualización: existen datos del comercio más recientes en el servidor.',
+            code: 'CONFIG_STALE_TIMESTAMP',
+            server_config: existing,
+          });
+          return;
+        }
+      }
+    }
+
+    const upsertRes = await client.query(
+      `INSERT INTO configuracion_comercio (id, datos, version, actualizado_en)
+       VALUES ('default', $1::jsonb, 1, now())
+       ON CONFLICT (id) DO UPDATE SET
+         datos = EXCLUDED.datos,
+         version = configuracion_comercio.version + 1,
+         actualizado_en = now()
+       RETURNING id, datos, version, actualizado_en`,
+      [JSON.stringify(normalized)]
+    );
+    rows = upsertRes.rows;
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
 
   await pool
     .query(

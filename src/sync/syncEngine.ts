@@ -602,8 +602,57 @@ async function executeSyncQueue(options?: { forceFullPull?: boolean }): Promise<
           await idbPut('audit_logs', { ...log, synced: true });
           confirmed = true;
         } else if (item.entity_type === 'store_settings') {
-          await backendSyncStoreSettings(item.payload as StoreSettings);
-          confirmed = true;
+          const stPayload = item.payload as StoreSettings;
+          try {
+            const syncRes = await backendSyncStoreSettings(stPayload);
+            if (syncRes.configuracion) {
+              const latestLocal = await idbGet<StoreSettings>('settings', 'default');
+              if (!latestLocal || latestLocal.updated_at === stPayload.updated_at) {
+                await idbPut('settings', {
+                  ...stPayload,
+                  id: 'default',
+                  version: syncRes.configuracion.version,
+                  updated_at: syncRes.configuracion.actualizado_en || stPayload.updated_at,
+                });
+              }
+            }
+            confirmed = true;
+          } catch (cfgErr) {
+            if (cfgErr instanceof BackendHttpError && cfgErr.status === 409) {
+              const errData = (cfgErr.data || {}) as {
+                server_config?: {
+                  datos?: Partial<StoreSettings> | null;
+                  version?: number;
+                  actualizado_en?: string | null;
+                };
+              };
+              const serverCfg = errData.server_config || (await backendGetStoreSettings().catch(() => null));
+              if (serverCfg?.datos && serverCfg.datos.store_name) {
+                const localCfg = await idbGet<StoreSettings>('settings', 'default');
+                await idbPut('settings', {
+                  id: 'default',
+                  store_name: String(serverCfg.datos.store_name || localCfg?.store_name || 'MI ALMACÉN'),
+                  address: String(serverCfg.datos.address ?? localCfg?.address ?? ''),
+                  phone: String(serverCfg.datos.phone ?? localCfg?.phone ?? ''),
+                  cuit_internal: String(serverCfg.datos.cuit_internal ?? localCfg?.cuit_internal ?? ''),
+                  ticket_footer: String(
+                    serverCfg.datos.ticket_footer ??
+                      localCfg?.ticket_footer ??
+                      'Comprobante interno no válido como factura fiscal. ¡Gracias por su compra!'
+                  ),
+                  allow_negative_stock: Boolean(
+                    serverCfg.datos.allow_negative_stock ?? localCfg?.allow_negative_stock ?? false
+                  ),
+                  ticket_width_mm: Number(serverCfg.datos.ticket_width_mm) === 58 ? 58 : 80,
+                  version: typeof serverCfg.version === 'number' ? serverCfg.version : localCfg?.version,
+                  updated_at: serverCfg.actualizado_en || serverCfg.datos.updated_at || new Date().toISOString(),
+                });
+              }
+              confirmed = true;
+            } else {
+              throw cfgErr;
+            }
+          }
         } else if (item.entity_type === 'supplier_upsert') {
           await backendUpsertSupplier(item.payload as Supplier);
           confirmed = true;
@@ -826,7 +875,13 @@ async function executeSyncQueue(options?: { forceFullPull?: boolean }): Promise<
             const localCfg = await idbGet<StoreSettings>('settings', 'default');
             const remoteUpdated = remoteCfg.actualizado_en || remoteCfg.datos.updated_at || '';
             const localUpdated = localCfg?.updated_at || '';
-            if (!localCfg || (remoteUpdated && remoteUpdated > localUpdated)) {
+            const remoteVersion = typeof remoteCfg.version === 'number' ? remoteCfg.version : 0;
+            const localVersion = typeof localCfg?.version === 'number' ? localCfg.version : 0;
+            if (
+              !localCfg ||
+              remoteVersion > localVersion ||
+              (remoteVersion === localVersion && remoteUpdated && remoteUpdated > localUpdated)
+            ) {
               await idbPut('settings', {
                 id: 'default',
                 store_name: String(remoteCfg.datos.store_name || localCfg?.store_name || 'MI ALMACÉN'),
@@ -842,6 +897,7 @@ async function executeSyncQueue(options?: { forceFullPull?: boolean }): Promise<
                   remoteCfg.datos.allow_negative_stock ?? localCfg?.allow_negative_stock ?? false
                 ),
                 ticket_width_mm: Number(remoteCfg.datos.ticket_width_mm) === 58 ? 58 : 80,
+                version: remoteVersion || undefined,
                 updated_at: remoteUpdated || new Date().toISOString(),
               });
             }

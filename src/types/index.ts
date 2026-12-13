@@ -41,6 +41,7 @@ export interface StoreSettings {
   ticket_footer: string;
   allow_negative_stock: boolean;
   ticket_width_mm: 58 | 80;
+  version?: number;
   updated_at: string;
 }
 

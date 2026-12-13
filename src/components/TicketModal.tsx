@@ -2,6 +2,7 @@ import React from 'react';
 import { Printer, FileDown, X, Copy } from 'lucide-react';
 import { PAYMENT_METHOD_LABELS, Sale, StoreSettings } from '../types';
 import { formatARS, formatDateTimeAR } from '../utils/format';
+import { buildDigitalTicketText, buildTicketHeaderData } from '../utils/storeSettings';
 import { useApp } from '../context/AppContext';
 
 interface TicketModalProps {
@@ -17,24 +18,13 @@ export const TicketModal: React.FC<TicketModalProps> = ({ sale, settings, onClos
     window.print();
   };
 
+  const header = buildTicketHeaderData(settings);
+
   const handleCopyDigital = async () => {
-    const lines = [
-      `*${settings?.store_name || 'MI ALMACÉN'}*`,
-      `Comprobante Interno N°: ${sale.receipt_number}`,
-      `Fecha: ${formatDateTimeAR(sale.created_at)}`,
-      '--------------------------------',
-      ...sale.items.map(
-        (it) => `${it.quantity} x ${it.product_name} (${formatARS(it.unit_price)}) = ${formatARS(it.subtotal)}`
-      ),
-      '--------------------------------',
-      `TOTAL: ${formatARS(sale.total)}`,
-      ...sale.payments.map((p) => `${PAYMENT_METHOD_LABELS[p.method]}: ${formatARS(p.amount)}`),
-      sale.change_given > 0 ? `Vuelto: ${formatARS(sale.change_given)}` : '',
-      'Comprobante interno no válido como factura fiscal.',
-    ].filter(Boolean);
+    const text = buildDigitalTicketText(sale, settings);
 
     try {
-      await navigator.clipboard.writeText(lines.join('\n'));
+      await navigator.clipboard.writeText(text);
       notify('Comprobante digital copiado al portapapeles.', 'success');
     } catch {
       notify('No se pudo copiar automáticamente.', 'error');
@@ -69,11 +59,12 @@ export const TicketModal: React.FC<TicketModalProps> = ({ sale, settings, onClos
           }}
         >
           <div style={{ textAlign: 'center', marginBottom: 10 }}>
-            <div style={{ fontWeight: 800, fontSize: '1.05rem' }}>{settings?.store_name || 'MI ALMACÉN'}</div>
-            {settings?.address && <div>{settings.address}</div>}
-            {settings?.phone && <div>Tel: {settings.phone}</div>}
+            <div style={{ fontWeight: 800, fontSize: '1.08rem', letterSpacing: '0.02em' }}>{header.storeName}</div>
+            {header.address && <div>{header.address}</div>}
+            {header.phone && <div>Tel: {header.phone}</div>}
+            {header.cuit && <div>CUIT: {header.cuit}</div>}
             <div style={{ marginTop: 4, fontSize: '0.75rem', fontWeight: 700 }}>
-              COMPROBANTE INTERNO (NO FISCAL)
+              {header.legend}
             </div>
           </div>
 

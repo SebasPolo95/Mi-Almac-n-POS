@@ -65,14 +65,63 @@ export async function saveStoreSettings(
   settings: StoreSettings,
   userName: string
 ): Promise<StoreSettings> {
+  const cleanName = String(settings.store_name ?? '').trim();
+  if (!cleanName) {
+    throw new Error('El nombre comercial es obligatorio.');
+  }
+  const cleanCuit = String(settings.cuit_internal ?? '').trim();
+  if (cleanCuit && !/^\d{2}-\d{8}-\d$/.test(cleanCuit)) {
+    throw new Error('El CUIT debe respetar el formato argentino XX-XXXXXXXX-X.');
+  }
+
+  const existing = await idbGet<StoreSettings>('settings', 'default');
+  const preservedVersion =
+    typeof settings.version === 'number'
+      ? settings.version
+      : typeof existing?.version === 'number'
+      ? existing.version
+      : undefined;
+
   const updated: StoreSettings = {
     ...settings,
     id: 'default',
+    store_name: cleanName,
+    address: String(settings.address ?? '').trim(),
+    phone: String(settings.phone ?? '').trim(),
+    cuit_internal: cleanCuit,
+    ticket_footer: String(settings.ticket_footer ?? '').trim(),
+    ...(typeof preservedVersion === 'number' ? { version: preservedVersion } : {}),
     updated_at: new Date().toISOString(),
   };
   await idbPut('settings', updated);
-  await enqueueSync('store_settings', updated);
-  await addAuditLog('ACTUALIZAR_CONFIGURACION', 'settings', 'default', { store_name: updated.store_name }, userName);
+
+  // Evitar múltiples ítems store_settings apilados offline con la misma versión base
+  const queue = await idbGetAll<SyncQueueItem>('sync_queue');
+  const pendingSettings = queue.find((q) => q.entity_type === 'store_settings' && q.status !== 'conflict');
+  if (pendingSettings) {
+    await idbPut('sync_queue', {
+      ...pendingSettings,
+      payload: updated,
+      status: 'pending',
+      attempts: 0,
+      last_error: undefined,
+      updated_at: updated.updated_at,
+    });
+  } else {
+    await enqueueSync('store_settings', updated);
+  }
+
+  await addAuditLog(
+    'ACTUALIZAR_CONFIGURACION',
+    'settings',
+    'default',
+    {
+      store_name: updated.store_name,
+      phone: updated.phone,
+      cuit_internal: updated.cuit_internal,
+    },
+    userName
+  );
   return updated;
 }
 

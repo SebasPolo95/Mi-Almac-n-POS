@@ -315,6 +315,7 @@ export const StudioAdminPage: React.FC = () => {
           ),
           allow_negative_stock: Boolean(cfg.datos.allow_negative_stock),
           ticket_width_mm: Number(cfg.datos.ticket_width_mm) === 58 ? 58 : 80,
+          version: typeof cfg.version === 'number' ? cfg.version : undefined,
           updated_at: cfg.actualizado_en || new Date().toISOString(),
         },
         currentUser?.full_name || 'Admin'

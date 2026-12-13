@@ -488,10 +488,22 @@ export async function backendSyncAuditLog(log: AuditLog) {
   });
 }
 
-export async function backendSyncStoreSettings(st: StoreSettings) {
-  return apiFetch<{ status: string }>('/api/configuracion', {
+export async function backendSyncStoreSettings(st: StoreSettings, options?: { force?: boolean }) {
+  return apiFetch<{
+    status: string;
+    configuracion?: {
+      id: string;
+      datos: Partial<StoreSettings> | null;
+      version: number;
+      actualizado_en: string | null;
+    };
+  }>('/api/configuracion', {
     method: 'POST',
-    body: JSON.stringify(st),
+    body: JSON.stringify({
+      ...st,
+      ...(typeof st.version === 'number' ? { expected_version: st.version } : {}),
+      ...(options?.force ? { force: true } : {}),
+    }),
   });
 }
 

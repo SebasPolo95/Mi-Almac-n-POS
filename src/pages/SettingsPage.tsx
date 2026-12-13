@@ -16,6 +16,12 @@ import {
 import { isSupabaseConfigured } from '../services/supabaseClient';
 import { pullCatalogFromSupabase } from '../sync/syncEngine';
 import { formatDateTimeAR } from '../utils/format';
+import {
+  buildTicketHeaderData,
+  formatCuitInput,
+  StoreSettingsValidationErrors,
+  validateStoreSettingsInput,
+} from '../utils/storeSettings';
 
 export const SettingsPage: React.FC = () => {
   const {
@@ -33,9 +39,12 @@ export const SettingsPage: React.FC = () => {
   const [storeName, setStoreName] = useState(settings?.store_name || 'MI ALMACÉN');
   const [address, setAddress] = useState(settings?.address || '');
   const [phone, setPhone] = useState(settings?.phone || '');
+  const [cuitInternal, setCuitInternal] = useState(settings?.cuit_internal || '');
   const [ticketFooter, setTicketFooter] = useState(settings?.ticket_footer || '');
   const [ticketWidth, setTicketWidth] = useState<58 | 80>(settings?.ticket_width_mm || 80);
   const [allowNegStock, setAllowNegStock] = useState(settings?.allow_negative_stock || false);
+  const [storeErrors, setStoreErrors] = useState<StoreSettingsValidationErrors>({});
+  const [storeSavedNotice, setStoreSavedNotice] = useState(false);
 
   const [users, setUsers] = useState<SafeUserProfile[]>([]);
   const [newUserName, setNewUserName] = useState('');
@@ -59,6 +68,7 @@ export const SettingsPage: React.FC = () => {
       setStoreName(settings.store_name);
       setAddress(settings.address);
       setPhone(settings.phone);
+      setCuitInternal(settings.cuit_internal || '');
       setTicketFooter(settings.ticket_footer);
       setTicketWidth(settings.ticket_width_mm);
       setAllowNegStock(settings.allow_negative_stock);
@@ -72,21 +82,47 @@ export const SettingsPage: React.FC = () => {
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!settings) return;
-    await saveStoreSettings(
-      {
-        ...settings,
-        store_name: storeName.trim() || 'MI ALMACÉN',
-        address: address.trim(),
-        phone: phone.trim(),
-        ticket_footer: ticketFooter.trim(),
-        ticket_width_mm: ticketWidth,
-        allow_negative_stock: allowNegStock,
-      },
-      currentUser?.full_name || 'Admin'
-    );
-    await refreshData();
-    if (navigator.onLine) triggerSync();
-    notify('Configuración del comercio guardada.', 'success');
+
+    const validation = validateStoreSettingsInput({
+      store_name: storeName,
+      phone,
+      cuit_internal: cuitInternal,
+    });
+    if (!validation.valid) {
+      setStoreErrors(validation.errors);
+      setStoreSavedNotice(false);
+      notify(
+        validation.errors.store_name ||
+          validation.errors.cuit_internal ||
+          'Revisá los datos del comercio antes de guardar.',
+        'error'
+      );
+      return;
+    }
+
+    setStoreErrors({});
+    try {
+      await saveStoreSettings(
+        {
+          ...settings,
+          store_name: validation.normalized.store_name,
+          address: address.trim(),
+          phone: validation.normalized.phone,
+          cuit_internal: validation.normalized.cuit_internal,
+          ticket_footer: ticketFooter.trim(),
+          ticket_width_mm: ticketWidth,
+          allow_negative_stock: allowNegStock,
+        },
+        currentUser?.full_name || 'Admin'
+      );
+      await refreshData();
+      if (navigator.onLine) triggerSync();
+      setStoreSavedNotice(true);
+      notify('Datos del comercio guardados correctamente.', 'success');
+    } catch (err) {
+      setStoreSavedNotice(false);
+      notify(err instanceof Error ? err.message : 'No se pudieron guardar los datos del comercio.', 'error');
+    }
   };
 
   const handleSetupInitialAdminPin = async (e: React.FormEvent) => {
@@ -404,28 +440,95 @@ export const SettingsPage: React.FC = () => {
 
       <div className="grid-2">
         {/* Datos del comercio */}
-        <form className="card" onSubmit={handleSaveSettings} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+        <form className="card" onSubmit={handleSaveSettings} noValidate style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           <h3 style={{ margin: 0, display: 'flex', alignItems: 'center', gap: 8 }}>
-            <Store size={19} /> Datos del Comercio y Ticket
+            <Store size={19} /> Datos del comercio
           </h3>
+          <p style={{ margin: 0, fontSize: '0.85rem', color: 'var(--text-muted)' }}>
+            Personalizá el encabezado de los tickets impresos y digitales de tu negocio. Los cambios se sincronizan con las demás terminales del comercio.
+          </p>
           <div>
-            <label className="label">Nombre del almacén / kiosco</label>
-            <input className="input" value={storeName} onChange={(e) => setStoreName(e.target.value)} required />
+            <label className="label">Nombre comercial *</label>
+            <input
+              className="input"
+              placeholder="Ej: Almacén Don Julio"
+              value={storeName}
+              onChange={(e) => {
+                setStoreName(e.target.value);
+                setStoreSavedNotice(false);
+                if (storeErrors.store_name) {
+                  setStoreErrors((prev) => ({ ...prev, store_name: undefined }));
+                }
+              }}
+              disabled={!permissions.canManageSettings}
+              required
+            />
+            {storeErrors.store_name && (
+              <div style={{ color: 'var(--danger)', fontSize: '0.8rem', marginTop: 4 }}>
+                {storeErrors.store_name}
+              </div>
+            )}
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+            <div>
+              <label className="label">Teléfono (opcional)</label>
+              <input
+                className="input"
+                placeholder="Ej: 351-555-1234"
+                value={phone}
+                onChange={(e) => {
+                  setPhone(e.target.value);
+                  setStoreSavedNotice(false);
+                }}
+                disabled={!permissions.canManageSettings}
+              />
+            </div>
+            <div>
+              <label className="label">CUIT (opcional)</label>
+              <input
+                className="input"
+                placeholder="XX-XXXXXXXX-X"
+                maxLength={13}
+                value={cuitInternal}
+                onChange={(e) => {
+                  setCuitInternal(formatCuitInput(e.target.value));
+                  setStoreSavedNotice(false);
+                  if (storeErrors.cuit_internal) {
+                    setStoreErrors((prev) => ({ ...prev, cuit_internal: undefined }));
+                  }
+                }}
+                disabled={!permissions.canManageSettings}
+              />
+              {storeErrors.cuit_internal && (
+                <div style={{ color: 'var(--danger)', fontSize: '0.8rem', marginTop: 4 }}>
+                  {storeErrors.cuit_internal}
+                </div>
+              )}
+            </div>
           </div>
           <div>
-            <label className="label">Dirección</label>
-            <input className="input" value={address} onChange={(e) => setAddress(e.target.value)} />
-          </div>
-          <div>
-            <label className="label">Teléfono / WhatsApp</label>
-            <input className="input" value={phone} onChange={(e) => setPhone(e.target.value)} />
+            <label className="label">Dirección (opcional)</label>
+            <input
+              className="input"
+              placeholder="Ej: Av. San Martín 450"
+              value={address}
+              onChange={(e) => {
+                setAddress(e.target.value);
+                setStoreSavedNotice(false);
+              }}
+              disabled={!permissions.canManageSettings}
+            />
           </div>
           <div>
             <label className="label">Ancho de impresora térmica</label>
             <select
               className="select"
               value={ticketWidth}
-              onChange={(e) => setTicketWidth(Number(e.target.value) === 58 ? 58 : 80)}
+              onChange={(e) => {
+                setTicketWidth(Number(e.target.value) === 58 ? 58 : 80);
+                setStoreSavedNotice(false);
+              }}
+              disabled={!permissions.canManageSettings}
             >
               <option value={80}>80 mm (Estándar)</option>
               <option value={58}>58 mm (Portátil)</option>
@@ -433,19 +536,82 @@ export const SettingsPage: React.FC = () => {
           </div>
           <div>
             <label className="label">Pie del comprobante interno</label>
-            <input className="input" value={ticketFooter} onChange={(e) => setTicketFooter(e.target.value)} />
+            <input
+              className="input"
+              value={ticketFooter}
+              onChange={(e) => {
+                setTicketFooter(e.target.value);
+                setStoreSavedNotice(false);
+              }}
+              disabled={!permissions.canManageSettings}
+            />
           </div>
+
+          {/* Vista previa del encabezado del ticket */}
+          {(() => {
+            const preview = buildTicketHeaderData({
+              store_name: storeName,
+              address,
+              phone,
+              cuit_internal: cuitInternal,
+            });
+            return (
+              <div
+                style={{
+                  background: '#f8fafc',
+                  border: '1px solid var(--border)',
+                  borderRadius: 8,
+                  padding: 10,
+                }}
+              >
+                <div style={{ fontSize: '0.78rem', fontWeight: 700, color: 'var(--text-muted)', marginBottom: 6 }}>
+                  Vista previa del encabezado del ticket ({ticketWidth} mm)
+                </div>
+                <div
+                  style={{
+                    maxWidth: ticketWidth === 58 ? '58mm' : '80mm',
+                    margin: '0 auto',
+                    background: '#ffffff',
+                    border: '1px dashed #94a3b8',
+                    borderRadius: 6,
+                    padding: '10px 12px',
+                    textAlign: 'center',
+                    fontFamily: "'Courier New', Courier, monospace",
+                    fontSize: '0.8rem',
+                    color: '#0f172a',
+                  }}
+                >
+                  <div style={{ fontWeight: 800, fontSize: '0.96rem' }}>{preview.storeName}</div>
+                  {preview.address && <div>{preview.address}</div>}
+                  {preview.phone && <div>Tel: {preview.phone}</div>}
+                  {preview.cuit && <div>CUIT: {preview.cuit}</div>}
+                  <div style={{ marginTop: 4, fontSize: '0.72rem', fontWeight: 700 }}>
+                    {preview.legend}
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
+
           <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.88rem' }}>
             <input
               type="checkbox"
               checked={allowNegStock}
-              onChange={(e) => setAllowNegStock(e.target.checked)}
+              onChange={(e) => {
+                setAllowNegStock(e.target.checked);
+                setStoreSavedNotice(false);
+              }}
               disabled={!permissions.canManageSettings}
             />
             Permitir stock negativo globalmente (no recomendado)
           </label>
+          {storeSavedNotice && (
+            <div className="alert alert-success" style={{ fontSize: '0.84rem', padding: '8px 12px' }}>
+              Datos del comercio guardados correctamente.
+            </div>
+          )}
           <button type="submit" className="btn btn-primary" disabled={!permissions.canManageSettings}>
-            Guardar Configuración
+            Guardar Datos del Comercio
           </button>
         </form>
 

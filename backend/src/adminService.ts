@@ -131,6 +131,29 @@ export interface NormalizedStoreConfig {
   updated_at: string;
 }
 
+export const ARG_CUIT_REGEX = /^\d{2}-\d{8}-\d$/;
+
+export function validateStoreConfigInput(raw: Record<string, unknown> | null | undefined): {
+  valid: boolean;
+  error?: string;
+} {
+  const src = raw || {};
+  if (Object.prototype.hasOwnProperty.call(src, 'store_name')) {
+    const storeName = String(src.store_name ?? '').trim();
+    if (!storeName) {
+      return { valid: false, error: 'El nombre comercial es obligatorio.' };
+    }
+  }
+  const cuit = String(src.cuit_internal ?? '').trim();
+  if (cuit && !ARG_CUIT_REGEX.test(cuit)) {
+    return {
+      valid: false,
+      error: 'El CUIT debe respetar el formato argentino XX-XXXXXXXX-X (ej: 20-12345678-9).',
+    };
+  }
+  return { valid: true };
+}
+
 export function normalizeStoreConfigPayload(raw: Record<string, unknown> | null | undefined): NormalizedStoreConfig {
   const src = raw || {};
   const storeName = String(src.store_name ?? 'MI ALMACÉN').trim() || 'MI ALMACÉN';
