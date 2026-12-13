@@ -121,7 +121,7 @@ jobs:
 
       - name: 5. Comprobar migración 008 sobre esquema histórico real (commit 868c6d8d8d50559dc0b6b6ea13c61dc04b2975f7)
         run: |
-          HIST_COMMIT="868c6d8d8d50559dc0b6b6ea13c61dc04b2975f7"
+          HIST_COMMIT="868c6d8c8d50559dc0b6b6ea13c61dc04b2975f7"
 
           if ! git cat-file -e "${HIST_COMMIT}^{commit}" 2>/dev/null; then
             echo "Commit ${HIST_COMMIT} no presente tras checkout; intentando fetch explícito desde origin..."
