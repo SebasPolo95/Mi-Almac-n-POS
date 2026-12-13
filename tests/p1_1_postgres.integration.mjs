@@ -663,7 +663,7 @@ test('8. P2.1: Concurrencia optimista 409 en proveedores/clientes y limpieza seg
     token: tokens.admin,
     body: {
       id: supConflictId,
-      name: `Proveedor Conflict ${RUN_ID}`,
+      nombre: `Proveedor Conflict ${RUN_ID}`,
       expected_version: 1,
     },
   });
@@ -673,7 +673,7 @@ test('8. P2.1: Concurrencia optimista 409 en proveedores/clientes y limpieza seg
     token: tokens.admin,
     body: {
       id: supConflictId,
-      name: `Proveedor Conflict V2 ${RUN_ID}`,
+      nombre: `Proveedor Conflict V2 ${RUN_ID}`,
       expected_version: 1,
     },
   });
@@ -685,7 +685,7 @@ test('8. P2.1: Concurrencia optimista 409 en proveedores/clientes y limpieza seg
     token: tokens.admin,
     body: {
       id: supConflictId,
-      name: `Proveedor Stale ${RUN_ID}`,
+      nombre: `Proveedor Stale ${RUN_ID}`,
       expected_version: 1,
     },
   });
@@ -700,7 +700,7 @@ test('8. P2.1: Concurrencia optimista 409 en proveedores/clientes y limpieza seg
     token: tokens.admin,
     body: {
       id: cliConflictId,
-      name: `Cliente Conflict ${RUN_ID}`,
+      nombre: `Cliente Conflict ${RUN_ID}`,
       expected_version: 1,
     },
   });
@@ -710,7 +710,7 @@ test('8. P2.1: Concurrencia optimista 409 en proveedores/clientes y limpieza seg
     token: tokens.admin,
     body: {
       id: cliConflictId,
-      name: `Cliente Conflict V2 ${RUN_ID}`,
+      nombre: `Cliente Conflict V2 ${RUN_ID}`,
       expected_version: 1,
     },
   });
@@ -722,7 +722,7 @@ test('8. P2.1: Concurrencia optimista 409 en proveedores/clientes y limpieza seg
     token: tokens.admin,
     body: {
       id: cliConflictId,
-      name: `Cliente Stale ${RUN_ID}`,
+      nombre: `Cliente Stale ${RUN_ID}`,
       expected_version: 1,
     },
   });
