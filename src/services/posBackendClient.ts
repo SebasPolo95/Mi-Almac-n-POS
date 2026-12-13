@@ -1,4 +1,5 @@
 import { ConsolidatedReportsData, mapConsolidatedReportsPayload, mapRemoteAuditLog, mapRemoteCashMovementFromAudit, mapRemoteCashSession, mapRemoteSale } from '../utils/reportMappers';
+import { parseRetryAfterMs } from '../sync/syncResilience';
 import {
   AuditLog,
   CashMovement,
@@ -28,30 +29,144 @@ export function clearBackendToken(): void {
   localStorage.removeItem(TOKEN_KEY);
 }
 
+export const DEFAULT_API_TIMEOUT_MS =
+  Number(import.meta.env.VITE_POS_API_TIMEOUT_MS || 15000) || 15000;
+
+export interface ApiFetchOptions extends RequestInit {
+  timeoutMs?: number;
+  skipAuthRefresh?: boolean;
+}
+
 export class BackendHttpError extends Error {
   status: number;
   data: unknown;
-  constructor(status: number, message: string, data?: unknown) {
+  retryAfterMs?: number | null;
+  isTimeout?: boolean;
+  constructor(
+    status: number,
+    message: string,
+    data?: unknown,
+    options?: { retryAfterMs?: number | null; isTimeout?: boolean }
+  ) {
     super(message);
     this.status = status;
     this.data = data;
+    this.retryAfterMs = options?.retryAfterMs ?? null;
+    this.isTimeout = options?.isTimeout ?? false;
   }
 }
 
-async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> {
+let refreshTokenInFlight: Promise<string | null> | null = null;
+
+export async function backendRefreshSessionToken(): Promise<string | null> {
+  if (!BACKEND_URL) return null;
+  const currentToken = getBackendToken();
+  if (!currentToken) return null;
+
+  if (refreshTokenInFlight) {
+    return refreshTokenInFlight;
+  }
+
+  refreshTokenInFlight = (async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), DEFAULT_API_TIMEOUT_MS);
+    try {
+      const res = await fetch(`${BACKEND_URL}/api/auth/refresh`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${currentToken}`,
+        },
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        if (res.status === 401) {
+          clearBackendToken();
+        }
+        return null;
+      }
+      const data = (await res.json().catch(() => ({}))) as { token?: string };
+      if (data.token) {
+        localStorage.setItem(TOKEN_KEY, data.token);
+        return data.token;
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+      refreshTokenInFlight = null;
+    }
+  })();
+
+  return refreshTokenInFlight;
+}
+
+async function apiFetch<T>(path: string, options: ApiFetchOptions = {}, hasRetriedAuth = false): Promise<T> {
   if (!BACKEND_URL) throw new Error('Backend autoalojado no configurado en .env');
-  const token = getBackendToken();
-  const res = await fetch(`${BACKEND_URL}${path}`, {
-    ...options,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      ...(options.headers || {}),
-    },
-  });
+  const { timeoutMs = DEFAULT_API_TIMEOUT_MS, skipAuthRefresh = false, signal: externalSignal, ...fetchInit } = options;
+
+  const controller = new AbortController();
+  let timedOut = false;
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, Math.max(1, timeoutMs));
+
+  let res: Response;
+  try {
+    const token = getBackendToken();
+    res = await fetch(`${BACKEND_URL}${path}`, {
+      ...fetchInit,
+      signal: controller.signal,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...(fetchInit.headers || {}),
+      },
+    });
+  } catch (err) {
+    if (timedOut) {
+      throw new BackendHttpError(408, 'Tiempo de espera agotado al conectar con el servidor.', undefined, {
+        isTimeout: true,
+      });
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  }
+
+  const isAuthEndpoint =
+    path === '/api/auth/login' ||
+    path === '/api/auth/pin' ||
+    path === '/api/auth/setup' ||
+    path === '/api/auth/refresh';
+
+  if (res.status === 401 && !skipAuthRefresh && !hasRetriedAuth && !isAuthEndpoint) {
+    const refreshed = await backendRefreshSessionToken();
+    if (refreshed) {
+      return apiFetch<T>(path, options, true);
+    }
+  }
+
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new BackendHttpError(res.status, (data as { error?: string }).error || `Error ${res.status}`, data);
+    const retryAfterHeader = typeof res.headers?.get === 'function' ? res.headers.get('Retry-After') : null;
+    const retryAfterMs = parseRetryAfterMs(retryAfterHeader);
+    throw new BackendHttpError(res.status, (data as { error?: string }).error || `Error ${res.status}`, data, {
+      retryAfterMs,
+    });
   }
   return data as T;
 }
@@ -610,7 +725,7 @@ export function subscribePosRealtime(
 }
 
 export async function backendUpsertSupplier(s: Supplier) {
-  return apiFetch('/api/proveedores', {
+  return apiFetch<BackendSupplierRow>('/api/proveedores', {
     method: 'POST',
     body: JSON.stringify({
       id: s.id,
@@ -621,6 +736,7 @@ export async function backendUpsertSupplier(s: Supplier) {
       direccion: s.address,
       notas: s.notes,
       activo: s.active,
+      expected_version: s.version ?? 1,
     }),
   });
 }
@@ -673,7 +789,7 @@ export async function backendSyncSupplierPayment(m: SupplierAccountMovement) {
 }
 
 export async function backendUpsertCustomer(c: Customer) {
-  return apiFetch('/api/clientes', {
+  return apiFetch<BackendCustomerRow>('/api/clientes', {
     method: 'POST',
     body: JSON.stringify({
       id: c.id,
@@ -685,6 +801,7 @@ export async function backendUpsertCustomer(c: Customer) {
       limite_credito: c.credit_limit,
       notas: c.notes,
       activo: c.active,
+      expected_version: c.version ?? 1,
     }),
   });
 }

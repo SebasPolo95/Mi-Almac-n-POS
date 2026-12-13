@@ -654,3 +654,96 @@ test('F. Consistencia: idempotencia de devoluciones/anulaciones, deduplicación 
   );
   assert.equal(mergedCm.id, state.cashMovId);
 });
+
+test('8. P2.1: Concurrencia optimista 409 en proveedores/clientes y limpieza segura de revoked_tokens en PostgreSQL 16', async () => {
+  // 1) Proveedor con expected_version obsoleto -> 409 SUPPLIER_VERSION_CONFLICT
+  const supConflictId = crypto.randomUUID();
+  const s1 = await api('/api/proveedores', {
+    method: 'POST',
+    token: tokens.admin,
+    body: {
+      id: supConflictId,
+      name: `Proveedor Conflict ${RUN_ID}`,
+      expected_version: 1,
+    },
+  });
+  assert.equal(s1.status, 200);
+  const s2 = await api('/api/proveedores', {
+    method: 'POST',
+    token: tokens.admin,
+    body: {
+      id: supConflictId,
+      name: `Proveedor Conflict V2 ${RUN_ID}`,
+      expected_version: 1,
+    },
+  });
+  assert.equal(s2.status, 200);
+  assert.equal(s2.data.version, 2);
+
+  const sStale = await api('/api/proveedores', {
+    method: 'POST',
+    token: tokens.admin,
+    body: {
+      id: supConflictId,
+      name: `Proveedor Stale ${RUN_ID}`,
+      expected_version: 1,
+    },
+  });
+  assert.equal(sStale.status, 409);
+  assert.equal(sStale.data.code, 'SUPPLIER_VERSION_CONFLICT');
+  assert.equal(sStale.data.server_supplier.version, 2);
+
+  // 2) Cliente con expected_version obsoleto -> 409 CUSTOMER_VERSION_CONFLICT
+  const cliConflictId = crypto.randomUUID();
+  const c1 = await api('/api/clientes', {
+    method: 'POST',
+    token: tokens.admin,
+    body: {
+      id: cliConflictId,
+      name: `Cliente Conflict ${RUN_ID}`,
+      expected_version: 1,
+    },
+  });
+  assert.equal(c1.status, 200);
+  const c2 = await api('/api/clientes', {
+    method: 'POST',
+    token: tokens.admin,
+    body: {
+      id: cliConflictId,
+      name: `Cliente Conflict V2 ${RUN_ID}`,
+      expected_version: 1,
+    },
+  });
+  assert.equal(c2.status, 200);
+  assert.equal(c2.data.version, 2);
+
+  const cStale = await api('/api/clientes', {
+    method: 'POST',
+    token: tokens.admin,
+    body: {
+      id: cliConflictId,
+      name: `Cliente Stale ${RUN_ID}`,
+      expected_version: 1,
+    },
+  });
+  assert.equal(cStale.status, 409);
+  assert.equal(cStale.data.code, 'CUSTOMER_VERSION_CONFLICT');
+  assert.equal(cStale.data.server_customer.version, 2);
+
+  // 3) Limpieza segura de revoked_tokens: cajero rechazado (403), admin autorizado (200)
+  const forbiddenCleanup = await api('/api/admin/maintenance/cleanup-tokens', {
+    method: 'POST',
+    token: tokens.cajero,
+    body: { grace_minutes: 60 },
+  });
+  assert.equal(forbiddenCleanup.status, 403);
+
+  const adminCleanup = await api('/api/admin/maintenance/cleanup-tokens', {
+    method: 'POST',
+    token: tokens.admin,
+    body: { grace_minutes: 60, batch_size: 1000 },
+  });
+  assert.equal(adminCleanup.status, 200);
+  assert.equal(adminCleanup.data.ok, true);
+  assert.equal(adminCleanup.data.grace_minutes, 60);
+});

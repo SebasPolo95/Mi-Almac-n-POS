@@ -53,6 +53,12 @@ import {
   mergeRemoteSupplierWithLocal,
 } from './syncMerge';
 import { getDeviceId } from '../utils/format';
+import {
+  classifySyncError,
+  computeNextRetryAt,
+  isQueueItemRetryReady,
+  isValidServerTime,
+} from './syncResilience';
 
 export interface IncrementalPullResult {
   pulledProducts: number;
@@ -235,7 +241,9 @@ export async function pullCatalogIncremental(forceFull = false): Promise<number>
       const merged = mergeRemoteProductWithLocal(remote, localMap.get(remote.id), queue);
       await idbPut('products', merged);
     }
-    await setSyncMeta('last_catalog_sync_at', server_time);
+    if (isValidServerTime(server_time)) {
+      await setSyncMeta('last_catalog_sync_at', server_time);
+    }
     return products.length;
   }
 
@@ -305,7 +313,11 @@ export async function pullIncrementalMultiTerminal(forceFull = false): Promise<I
       const merged = mergeRemoteCustomerWithLocal(remote, localMap.get(remote.id), queue, localSales);
       await idbPut('customers', merged);
     }
-    await setSyncMeta('last_customers_sync_at', server_time);
+    if (isValidServerTime(server_time)) {
+      await setSyncMeta('last_customers_sync_at', server_time);
+    } else {
+      result.errors.push('Cursor server_time inválido al descargar clientes; se conserva el cursor anterior.');
+    }
     result.pulledCustomers = customers.length;
   } catch (err) {
     if (!(err instanceof BackendHttpError && err.status === 403)) {
@@ -325,7 +337,11 @@ export async function pullIncrementalMultiTerminal(forceFull = false): Promise<I
       const merged = mergeRemoteSupplierWithLocal(remote, localMap.get(remote.id), queue);
       await idbPut('suppliers', merged);
     }
-    await setSyncMeta('last_suppliers_sync_at', server_time);
+    if (isValidServerTime(server_time)) {
+      await setSyncMeta('last_suppliers_sync_at', server_time);
+    } else {
+      result.errors.push('Cursor server_time inválido al descargar proveedores; se conserva el cursor anterior.');
+    }
     result.pulledSuppliers = suppliers.length;
   } catch (err) {
     if (!(err instanceof BackendHttpError && err.status === 403)) {
@@ -345,7 +361,11 @@ export async function pullIncrementalMultiTerminal(forceFull = false): Promise<I
       const merged = mergeRemoteSaleWithLocal(remote, localMap.get(remote.id), queue);
       await idbPut('sales', merged);
     }
-    await setSyncMeta('last_sales_sync_at', server_time);
+    if (isValidServerTime(server_time)) {
+      await setSyncMeta('last_sales_sync_at', server_time);
+    } else {
+      result.errors.push('Cursor server_time inválido al descargar ventas; se conserva el cursor anterior.');
+    }
     result.pulledSales = sales.length;
   } catch (err) {
     if (!(err instanceof BackendHttpError && err.status === 403)) {
@@ -365,7 +385,11 @@ export async function pullIncrementalMultiTerminal(forceFull = false): Promise<I
       const merged = mergeRemoteCashSessionWithLocal(remote, localMap.get(remote.id), queue);
       await idbPut('cash_sessions', merged);
     }
-    await setSyncMeta('last_cash_sessions_sync_at', server_time);
+    if (isValidServerTime(server_time)) {
+      await setSyncMeta('last_cash_sessions_sync_at', server_time);
+    } else {
+      result.errors.push('Cursor server_time inválido al descargar sesiones de caja; se conserva el cursor anterior.');
+    }
     result.pulledCashSessions = cash_sessions.length;
   } catch (err) {
     if (!(err instanceof BackendHttpError && err.status === 403)) {
@@ -387,7 +411,11 @@ export async function pullIncrementalMultiTerminal(forceFull = false): Promise<I
       const merged = mergeRemoteCashMovementWithLocal(remote, existingLocal, queue);
       await idbPut('cash_movements', merged);
     }
-    await setSyncMeta('last_cash_movements_sync_at', server_time);
+    if (isValidServerTime(server_time)) {
+      await setSyncMeta('last_cash_movements_sync_at', server_time);
+    } else {
+      result.errors.push('Cursor server_time inválido al descargar movimientos de caja; se conserva el cursor anterior.');
+    }
     result.pulledCashMovements = cash_movements.length;
   } catch (err) {
     if (!(err instanceof BackendHttpError && err.status === 403)) {
@@ -458,11 +486,9 @@ async function executeSyncQueue(options?: { forceFullPull?: boolean }): Promise<
     return 0;
   };
 
+  const nowMs = Date.now();
   const pending = queue
-    .filter((q) => {
-      const st = q.status as string;
-      return st === 'pending' || st === 'failed' || st === 'error' || st === 'processing' || st === 'syncing';
-    })
+    .filter((q) => isQueueItemRetryReady(q, nowMs))
     .sort((a, b) => {
       const cmp = a.created_at.localeCompare(b.created_at);
       if (cmp !== 0) return cmp;
@@ -583,9 +609,28 @@ async function executeSyncQueue(options?: { forceFullPull?: boolean }): Promise<
           }
         } else if (item.entity_type === 'inventory_movement') {
           const mov = item.payload as InventoryMovement;
-          await backendSyncInventoryMovement(mov);
-          await idbPut('inventory_movements', { ...mov, synced: true });
-          confirmed = true;
+          try {
+            await backendSyncInventoryMovement(mov);
+            await idbPut('inventory_movements', { ...mov, synced: true });
+            confirmed = true;
+          } catch (err) {
+            if (err instanceof BackendHttpError && err.status === 409) {
+              conflicts++;
+              await idbPut('sync_queue', {
+                ...item,
+                status: 'conflict',
+                error_kind: 'conflict',
+                http_status: 409,
+                attempts: item.attempts + 1,
+                conflict_details: err.data,
+                last_error: err.message,
+                next_retry_at: undefined,
+                updated_at: new Date().toISOString(),
+              });
+              continue;
+            }
+            throw err;
+          }
         } else if (item.entity_type === 'cash_session') {
           const session = item.payload as CashSession;
           await backendSyncCashSession(session);
@@ -654,21 +699,94 @@ async function executeSyncQueue(options?: { forceFullPull?: boolean }): Promise<
             }
           }
         } else if (item.entity_type === 'supplier_upsert') {
-          await backendUpsertSupplier(item.payload as Supplier);
-          confirmed = true;
+          const localSup = item.payload as Supplier;
+          try {
+            const updatedRow = await backendUpsertSupplier(localSup);
+            const currentLocal = await idbGet<Supplier>('suppliers', localSup.id);
+            if (currentLocal) {
+              await idbPut('suppliers', {
+                ...currentLocal,
+                version: updatedRow.version || (currentLocal.version || 1) + 1,
+              });
+            }
+            confirmed = true;
+          } catch (err) {
+            if (err instanceof BackendHttpError && err.status === 409) {
+              conflicts++;
+              await idbPut('sync_queue', {
+                ...item,
+                status: 'conflict',
+                error_kind: 'conflict',
+                http_status: 409,
+                attempts: item.attempts + 1,
+                conflict_details: err.data,
+                last_error: err.message,
+                next_retry_at: undefined,
+                updated_at: new Date().toISOString(),
+              });
+              continue;
+            }
+            throw err;
+          }
         } else if (item.entity_type === 'purchase') {
           const pur = item.payload as Purchase;
-          await backendSyncPurchase(pur);
-          await idbPut('purchases', { ...pur, synced: true });
-          confirmed = true;
+          try {
+            await backendSyncPurchase(pur);
+            await idbPut('purchases', { ...pur, synced: true });
+            confirmed = true;
+          } catch (err) {
+            if (err instanceof BackendHttpError && err.status === 409) {
+              conflicts++;
+              await idbPut('sync_queue', {
+                ...item,
+                status: 'conflict',
+                error_kind: 'conflict',
+                http_status: 409,
+                attempts: item.attempts + 1,
+                conflict_details: err.data,
+                last_error: err.message,
+                next_retry_at: undefined,
+                updated_at: new Date().toISOString(),
+              });
+              continue;
+            }
+            throw err;
+          }
         } else if (item.entity_type === 'supplier_payment') {
           const sm = item.payload as SupplierAccountMovement;
           await backendSyncSupplierPayment(sm);
           await idbPut('supplier_movements', { ...sm, synced: true });
           confirmed = true;
         } else if (item.entity_type === 'customer_upsert') {
-          await backendUpsertCustomer(item.payload as Customer);
-          confirmed = true;
+          const localCus = item.payload as Customer;
+          try {
+            const updatedRow = await backendUpsertCustomer(localCus);
+            const currentLocal = await idbGet<Customer>('customers', localCus.id);
+            if (currentLocal) {
+              await idbPut('customers', {
+                ...currentLocal,
+                version: updatedRow.version || (currentLocal.version || 1) + 1,
+              });
+            }
+            confirmed = true;
+          } catch (err) {
+            if (err instanceof BackendHttpError && err.status === 409) {
+              conflicts++;
+              await idbPut('sync_queue', {
+                ...item,
+                status: 'conflict',
+                error_kind: 'conflict',
+                http_status: 409,
+                attempts: item.attempts + 1,
+                conflict_details: err.data,
+                last_error: err.message,
+                next_retry_at: undefined,
+                updated_at: new Date().toISOString(),
+              });
+              continue;
+            }
+            throw err;
+          }
         } else if (item.entity_type === 'customer_payment') {
           const cm = item.payload as CustomerAccountMovement;
           await backendSyncCustomerPayment(cm);
@@ -842,13 +960,63 @@ async function executeSyncQueue(options?: { forceFullPull?: boolean }): Promise<
         const failedSaleTxId = (item.payload as Sale | undefined)?.client_tx_id || item.client_tx_id;
         if (failedSaleTxId) blockedSaleClientTxIds.add(failedSaleTxId);
       }
+      const classified = classifySyncError(err);
+
+      if (classified.kind === 'auth') {
+        failed++;
+        await idbPut('sync_queue', {
+          ...item,
+          status: 'failed',
+          error_kind: 'auth',
+          http_status: 401,
+          last_error: 'Sesión expirada o no autorizada. Iniciá sesión nuevamente para continuar.',
+          next_retry_at: undefined,
+          updated_at: new Date().toISOString(),
+        });
+        // Detener el envío del resto de la cola sin marcarlas como error permanente
+        break;
+      }
+
+      if (classified.kind === 'conflict') {
+        conflicts++;
+        await idbPut('sync_queue', {
+          ...item,
+          status: 'conflict',
+          error_kind: 'conflict',
+          http_status: 409,
+          attempts: item.attempts + 1,
+          last_error: classified.message,
+          next_retry_at: undefined,
+          updated_at: new Date().toISOString(),
+        });
+        continue;
+      }
+
       failed++;
-      const message = err instanceof Error ? err.message : 'Error de red o servidor';
+      const nextAttempts = item.attempts + 1;
+      if (classified.kind === 'permanent') {
+        await idbPut('sync_queue', {
+          ...item,
+          status: 'failed',
+          error_kind: 'permanent',
+          http_status: classified.status,
+          attempts: nextAttempts,
+          last_error: classified.message,
+          next_retry_at: undefined,
+          updated_at: new Date().toISOString(),
+        });
+        continue;
+      }
+
+      const nextRetryAt = computeNextRetryAt(nextAttempts, { retryAfterMs: classified.retryAfterMs });
       await idbPut('sync_queue', {
         ...item,
         status: 'failed',
-        attempts: item.attempts + 1,
-        last_error: message,
+        error_kind: 'temporary',
+        http_status: classified.status,
+        attempts: nextAttempts,
+        last_error: classified.message,
+        next_retry_at: nextRetryAt,
         updated_at: new Date().toISOString(),
       });
     }

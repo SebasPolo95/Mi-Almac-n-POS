@@ -15,6 +15,7 @@ export interface AuthUser {
   rol: PosRole;
   jti?: string;
   token_version?: number;
+  exp?: number;
 }
 
 const envJwtSecret = process.env.JWT_SECRET?.trim();

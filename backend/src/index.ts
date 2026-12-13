@@ -8,6 +8,7 @@ import { AuthUser, ensureInitialAdmin, getJwtSecretForWs } from './auth.js';
 import { ensureBucket } from './storage.js';
 import { checkDatabaseHealth, pool, startRealtimeListener } from './db.js';
 import { sanitizeErrorMessage } from './backupService.js';
+import { startBackendMaintenanceScheduler } from './maintenanceService.js';
 
 const app = express();
 app.set('trust proxy', process.env.TRUST_PROXY ? (process.env.TRUST_PROXY === 'true' ? 1 : process.env.TRUST_PROXY) : 'loopback');
@@ -164,11 +165,14 @@ function broadcastRealtime(payload: string) {
 
 const PORT = Number(process.env.PORT || 4000);
 
+let stopMaintenanceScheduler: (() => void) | null = null;
+
 server.listen(PORT, async () => {
   console.log(`MI ALMACÉN POS Backend corriendo en http://localhost:${PORT}`);
   await ensureInitialAdmin();
   await ensureBucket();
   await startRealtimeListener(broadcastRealtime);
+  stopMaintenanceScheduler = startBackendMaintenanceScheduler();
 });
 
 let shuttingDown = false;
@@ -177,6 +181,10 @@ function gracefulShutdown(signal: string) {
   shuttingDown = true;
   console.log(`Recibido ${signal}. Cerrando servidor ordenadamente...`);
   clearInterval(wsHeartbeatTimer);
+  if (stopMaintenanceScheduler) {
+    stopMaintenanceScheduler();
+    stopMaintenanceScheduler = null;
+  }
   wss.close(() => {
     server.close(() => {
       pool

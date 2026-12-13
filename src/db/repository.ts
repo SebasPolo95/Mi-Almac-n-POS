@@ -170,6 +170,35 @@ export async function addAuditLog(
   return log;
 }
 
+export async function coalescePendingEntityUpsert(
+  entityType: 'product_upsert' | 'supplier_upsert' | 'customer_upsert',
+  entityId: string,
+  payload: unknown
+): Promise<void> {
+  const queue = await idbGetAll<SyncQueueItem>('sync_queue');
+  const existing = queue.find((q) => {
+    if (q.entity_type !== entityType) return false;
+    if (q.status === 'conflict' || q.status === 'synced' || q.error_kind === 'permanent') return false;
+    const rawPayload = q.payload && typeof q.payload === 'object' ? Object(q.payload) : null;
+    return rawPayload ? rawPayload.id === entityId : false;
+  });
+  if (existing) {
+    await idbPut('sync_queue', {
+      ...existing,
+      payload,
+      status: 'pending',
+      attempts: 0,
+      last_error: undefined,
+      error_kind: undefined,
+      http_status: undefined,
+      next_retry_at: undefined,
+      updated_at: new Date().toISOString(),
+    });
+    return;
+  }
+  await enqueueSync(entityType, payload);
+}
+
 export async function upsertProduct(
   input: Omit<Product, 'created_at' | 'updated_at' | 'margin_percent' | 'markup_percent'> & {
     created_at?: string;
@@ -191,7 +220,7 @@ export async function upsertProduct(
   };
 
   await idbPut('products', product);
-  await enqueueSync('product_upsert', product);
+  await coalescePendingEntityUpsert('product_upsert', product.id, product);
 
   if (existing && (existing.sale_price !== product.sale_price || existing.cost_price !== product.cost_price)) {
     await addAuditLog(
@@ -229,7 +258,7 @@ export async function toggleProductActive(
   if (!existing) throw new Error('Producto no encontrado.');
   const updated: Product = { ...existing, active, updated_at: new Date().toISOString() };
   await idbPut('products', updated);
-  await enqueueSync('product_upsert', updated);
+  await coalescePendingEntityUpsert('product_upsert', updated.id, updated);
   await addAuditLog(
     active ? 'REACTIVAR_PRODUCTO' : 'DESACTIVAR_PRODUCTO',
     'product',
@@ -248,7 +277,7 @@ export async function toggleProductFavorite(
   if (!existing) throw new Error('Producto no encontrado.');
   const updated: Product = { ...existing, is_favorite: isFavorite, updated_at: new Date().toISOString() };
   await idbPut('products', updated);
-  await enqueueSync('product_upsert', updated);
+  await coalescePendingEntityUpsert('product_upsert', updated.id, updated);
   return updated;
 }
 
@@ -1084,7 +1113,7 @@ export async function upsertSupplier(
     updated_at: now,
   };
   await idbPut('suppliers', supplier);
-  await enqueueSync('supplier_upsert', supplier);
+  await coalescePendingEntityUpsert('supplier_upsert', supplier.id, supplier);
   await addAuditLog(
     existing ? 'MODIFICAR_PROVEEDOR' : 'ALTA_PROVEEDOR',
     'supplier',
@@ -1388,7 +1417,7 @@ export async function upsertCustomer(
     updated_at: now,
   };
   await idbPut('customers', customer);
-  await enqueueSync('customer_upsert', customer);
+  await coalescePendingEntityUpsert('customer_upsert', customer.id, customer);
 
   if (existing && existing.credit_limit !== customer.credit_limit) {
     await addAuditLog(

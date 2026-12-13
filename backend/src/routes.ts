@@ -13,6 +13,7 @@ import {
   verifySecretAsync,
 } from './auth.js';
 import { getSignedDownloadUrl, headObject, uploadObject } from './storage.js';
+import { cleanupExpiredRevokedTokens } from './maintenanceService.js';
 import {
   ConcurrentBackupError,
   DEFAULT_BACKUP_DIR,
@@ -396,7 +397,7 @@ router.post('/auth/ws-ticket', requireAuth, asyncHandler(async (req, res) => {
 router.post('/auth/logout', requireAuth, asyncHandler(async (req, res) => {
   const user = (req as Request & { user: AuthUser }).user;
   if (user.jti) {
-    await revokeToken(user.jti);
+    await revokeToken(user.jti, user.exp ? new Date(user.exp * 1000).toISOString() : undefined);
   }
   res.json({ status: 'logged_out' });
 }));
@@ -515,7 +516,7 @@ router.post('/auth/change-password', requireAuth, asyncHandler(async (req, res) 
   );
 
   if (authUser.jti) {
-    await revokeToken(authUser.jti).catch(() => {});
+    await revokeToken(authUser.jti, authUser.exp ? new Date(authUser.exp * 1000).toISOString() : undefined).catch(() => {});
   }
 
   const updated = updatedRows[0];
@@ -2303,32 +2304,69 @@ router.post('/proveedores', requireAuth, requireRoles('admin', 'encargado'), asy
     res.status(400).json({ error: 'El nombre del proveedor es obligatorio.' });
     return;
   }
-  // Nunca sobrescribir saldo_actual en actualizaciones generales de proveedor
-  const { rows } = await pool.query(
-    `INSERT INTO proveedores (id, nombre, cuit, telefono, email, direccion, notas, activo, version)
-     VALUES (COALESCE($1::uuid, gen_random_uuid()), $2, $3, $4, $5, $6, $7, COALESCE($8, true), 1)
-     ON CONFLICT (id) DO UPDATE SET
-       nombre = EXCLUDED.nombre,
-       cuit = EXCLUDED.cuit,
-       telefono = EXCLUDED.telefono,
-       email = EXCLUDED.email,
-       direccion = EXCLUDED.direccion,
-       notas = EXCLUDED.notas,
-       activo = EXCLUDED.activo,
-       version = proveedores.version + 1,
-       actualizado_en = now()
-     RETURNING *`,
-    [
-      p.id || null,
-      String(p.nombre).trim(),
-      p.cuit || '',
-      p.telefono || '',
-      p.email || '',
-      p.direccion || '',
-      p.notas || '',
-      p.activo ?? true,
-    ]
-  );
+  const hasExpectedVersion =
+    p.expected_version !== undefined &&
+    p.expected_version !== null &&
+    Number.isFinite(Number(p.expected_version));
+  const expectedVersion = hasExpectedVersion ? Number(p.expected_version) : null;
+
+  const client = await pool.connect();
+  let rows;
+  try {
+    await client.query('BEGIN');
+    if (p.id) {
+      const { rows: curRows } = await client.query(
+        'SELECT * FROM proveedores WHERE id = $1::uuid FOR UPDATE',
+        [p.id]
+      );
+      if (curRows.length > 0) {
+        const serverVersion = Number(curRows[0].version);
+        if (expectedVersion !== null && expectedVersion !== serverVersion) {
+          await client.query('ROLLBACK');
+          res.status(409).json({
+            error: 'Conflicto de versión: el proveedor fue modificado desde otro terminal.',
+            code: 'SUPPLIER_VERSION_CONFLICT',
+            server_supplier: curRows[0],
+          });
+          return;
+        }
+      }
+    }
+
+    // Nunca sobrescribir saldo_actual en actualizaciones generales de proveedor
+    const upsertRes = await client.query(
+      `INSERT INTO proveedores (id, nombre, cuit, telefono, email, direccion, notas, activo, version)
+       VALUES (COALESCE($1::uuid, gen_random_uuid()), $2, $3, $4, $5, $6, $7, COALESCE($8, true), 1)
+       ON CONFLICT (id) DO UPDATE SET
+         nombre = EXCLUDED.nombre,
+         cuit = EXCLUDED.cuit,
+         telefono = EXCLUDED.telefono,
+         email = EXCLUDED.email,
+         direccion = EXCLUDED.direccion,
+         notas = EXCLUDED.notas,
+         activo = EXCLUDED.activo,
+         version = proveedores.version + 1,
+         actualizado_en = now()
+       RETURNING *`,
+      [
+        p.id || null,
+        String(p.nombre).trim(),
+        p.cuit || '',
+        p.telefono || '',
+        p.email || '',
+        p.direccion || '',
+        p.notas || '',
+        p.activo ?? true,
+      ]
+    );
+    rows = upsertRes.rows;
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
   res.json(rows[0]);
 }));
 
@@ -2622,34 +2660,71 @@ router.post('/clientes', requireAuth, requireRoles('admin', 'encargado'), asyncH
     res.status(400).json({ error: 'El nombre del cliente es obligatorio.' });
     return;
   }
-  // Nunca sobrescribir saldo_actual en actualizaciones generales de cliente
-  const { rows } = await pool.query(
-    `INSERT INTO clientes (id, nombre, dni_cuit, telefono, email, direccion, limite_credito, notas, activo, version)
-     VALUES (COALESCE($1::uuid, gen_random_uuid()), $2, $3, $4, $5, $6, $7, $8, COALESCE($9, true), 1)
-     ON CONFLICT (id) DO UPDATE SET
-       nombre = EXCLUDED.nombre,
-       dni_cuit = EXCLUDED.dni_cuit,
-       telefono = EXCLUDED.telefono,
-       email = EXCLUDED.email,
-       direccion = EXCLUDED.direccion,
-       limite_credito = EXCLUDED.limite_credito,
-       notas = EXCLUDED.notas,
-       activo = EXCLUDED.activo,
-       version = clientes.version + 1,
-       actualizado_en = now()
-     RETURNING *`,
-    [
-      c.id || null,
-      String(c.nombre).trim(),
-      c.dni_cuit || '',
-      c.telefono || '',
-      c.email || '',
-      c.direccion || '',
-      Math.max(0, Number(c.limite_credito) || 0),
-      c.notas || '',
-      c.activo ?? true,
-    ]
-  );
+  const hasExpectedVersion =
+    c.expected_version !== undefined &&
+    c.expected_version !== null &&
+    Number.isFinite(Number(c.expected_version));
+  const expectedVersion = hasExpectedVersion ? Number(c.expected_version) : null;
+
+  const client = await pool.connect();
+  let rows;
+  try {
+    await client.query('BEGIN');
+    if (c.id) {
+      const { rows: curRows } = await client.query(
+        'SELECT * FROM clientes WHERE id = $1::uuid FOR UPDATE',
+        [c.id]
+      );
+      if (curRows.length > 0) {
+        const serverVersion = Number(curRows[0].version);
+        if (expectedVersion !== null && expectedVersion !== serverVersion) {
+          await client.query('ROLLBACK');
+          res.status(409).json({
+            error: 'Conflicto de versión: el cliente fue modificado desde otro terminal.',
+            code: 'CUSTOMER_VERSION_CONFLICT',
+            server_customer: curRows[0],
+          });
+          return;
+        }
+      }
+    }
+
+    // Nunca sobrescribir saldo_actual en actualizaciones generales de cliente
+    const upsertRes = await client.query(
+      `INSERT INTO clientes (id, nombre, dni_cuit, telefono, email, direccion, limite_credito, notas, activo, version)
+       VALUES (COALESCE($1::uuid, gen_random_uuid()), $2, $3, $4, $5, $6, $7, $8, COALESCE($9, true), 1)
+       ON CONFLICT (id) DO UPDATE SET
+         nombre = EXCLUDED.nombre,
+         dni_cuit = EXCLUDED.dni_cuit,
+         telefono = EXCLUDED.telefono,
+         email = EXCLUDED.email,
+         direccion = EXCLUDED.direccion,
+         limite_credito = EXCLUDED.limite_credito,
+         notas = EXCLUDED.notas,
+         activo = EXCLUDED.activo,
+         version = clientes.version + 1,
+         actualizado_en = now()
+       RETURNING *`,
+      [
+        c.id || null,
+        String(c.nombre).trim(),
+        c.dni_cuit || '',
+        c.telefono || '',
+        c.email || '',
+        c.direccion || '',
+        Math.max(0, Number(c.limite_credito) || 0),
+        c.notas || '',
+        c.activo ?? true,
+      ]
+    );
+    rows = upsertRes.rows;
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
   res.json(rows[0]);
 }));
 
@@ -2850,4 +2925,34 @@ router.get('/auditoria', requireAuth, requireRoles('admin', 'encargado', 'audito
     [desde, hasta, usuario, deviceId, entidad, accion]
   );
   res.json(rows);
+}));
+
+router.post('/admin/maintenance/cleanup-tokens', requireAuth, requireRoles('admin'), asyncHandler(async (req, res) => {
+  const actor = (req as Request & { user: AuthUser }).user;
+  const graceMinutes = typeof req.body?.grace_minutes === 'number' ? req.body.grace_minutes : undefined;
+  const batchSize = typeof req.body?.batch_size === 'number' ? req.body.batch_size : undefined;
+  const result = await cleanupExpiredRevokedTokens({ graceMinutes, batchSize });
+
+  await pool.query(
+    `INSERT INTO auditoria (client_tx_id, accion, entidad, entidad_id, detalle, device_id, usuario_nombre, synced_by)
+     VALUES ($1, 'LIMPIEZA_TOKENS_REVOCADOS', 'sistema', 'revoked_tokens', $2::jsonb, 'server', $3, $3)`,
+    [
+      crypto.randomUUID(),
+      JSON.stringify({
+        deleted_count: result.deletedCount,
+        grace_minutes: result.graceMinutes,
+        batch_size: result.batchSize,
+        skipped_because_in_flight: Boolean(result.skippedBecauseInFlight),
+      }),
+      actor.nombre_completo,
+    ]
+  );
+
+  res.json({
+    ok: true,
+    deleted_count: result.deletedCount,
+    grace_minutes: result.graceMinutes,
+    batch_size: result.batchSize,
+    skipped_because_in_flight: Boolean(result.skippedBecauseInFlight),
+  });
 }));

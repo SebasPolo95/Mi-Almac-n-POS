@@ -275,6 +275,9 @@ export interface SyncQueueItem {
   status: SyncStatus;
   attempts: number;
   last_error?: string;
+  error_kind?: 'temporary' | 'permanent' | 'auth' | 'conflict';
+  http_status?: number;
+  next_retry_at?: string;
   conflict_details?: unknown;
   created_at: string;
   updated_at: string;
