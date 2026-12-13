@@ -168,7 +168,7 @@ const PORT = Number(process.env.PORT || 4000);
 let stopMaintenanceScheduler: (() => void) | null = null;
 
 server.listen(PORT, async () => {
-  console.log(`MI ALMACÉN POS Backend corriendo en http://localhost:${PORT}`);
+  console.log(`NEXORA POS Backend corriendo en http://localhost:${PORT}`);
   await ensureInitialAdmin();
   await ensureBucket();
   await startRealtimeListener(broadcastRealtime);

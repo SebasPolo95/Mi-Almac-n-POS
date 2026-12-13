@@ -36,7 +36,7 @@ export const SettingsPage: React.FC = () => {
     notify,
   } = useApp();
 
-  const [storeName, setStoreName] = useState(settings?.store_name || 'MI ALMACÉN');
+  const [storeName, setStoreName] = useState(settings?.store_name || 'NEXORA POS');
   const [address, setAddress] = useState(settings?.address || '');
   const [phone, setPhone] = useState(settings?.phone || '');
   const [cuitInternal, setCuitInternal] = useState(settings?.cuit_internal || '');

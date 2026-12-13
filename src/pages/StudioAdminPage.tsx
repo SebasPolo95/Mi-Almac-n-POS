@@ -306,7 +306,7 @@ export const StudioAdminPage: React.FC = () => {
       await saveStoreSettings(
         {
           id: 'default',
-          store_name: String(cfg.datos.store_name || settings?.store_name || 'MI ALMACÉN'),
+          store_name: String(cfg.datos.store_name || settings?.store_name || 'NEXORA POS'),
           address: String(cfg.datos.address ?? ''),
           phone: String(cfg.datos.phone ?? ''),
           cuit_internal: String(cfg.datos.cuit_internal ?? ''),
@@ -738,7 +738,7 @@ export const StudioAdminPage: React.FC = () => {
               <Store size={18} /> Configuración Centralizada del Comercio
             </h3>
             <div style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>
-              Comercio local actual: <strong>{settings?.store_name || 'MI ALMACÉN'}</strong> • Ancho ticket:{' '}
+              Comercio local actual: <strong>{settings?.store_name || 'NEXORA POS'}</strong> • Ancho ticket:{' '}
               <strong>{settings?.ticket_width_mm || 80} mm</strong>
             </div>
             <div style={{ fontSize: '0.82rem', color: 'var(--text-muted)' }}>

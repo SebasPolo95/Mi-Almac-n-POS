@@ -39,7 +39,7 @@ export const CashCloseModal: React.FC<CashCloseModalProps> = ({ session, setting
 
   const handleCopy = async () => {
     const lines = [
-      `*CIERRE DE CAJA - ${settings?.store_name || 'MI ALMACÉN'}*`,
+      `*CIERRE DE CAJA - ${settings?.store_name || 'NEXORA POS'}*`,
       `Terminal: ${deviceId}`,
       `Apertura: ${formatDateTimeAR(openedAt)} (${openedBy})`,
       `Cierre: ${closedAt ? formatDateTimeAR(closedAt) : '—'} (${closedBy})`,
@@ -100,7 +100,7 @@ export const CashCloseModal: React.FC<CashCloseModalProps> = ({ session, setting
           }}
         >
           <div style={{ textAlign: 'center', marginBottom: 10 }}>
-            <div style={{ fontWeight: 800, fontSize: '1.05rem' }}>{settings?.store_name || 'MI ALMACÉN'}</div>
+            <div style={{ fontWeight: 800, fontSize: '1.05rem' }}>{settings?.store_name || 'NEXORA POS'}</div>
             <div style={{ marginTop: 4, fontWeight: 700 }}>ARQUEO Y CIERRE DE CAJA</div>
           </div>
 

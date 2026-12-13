@@ -156,7 +156,7 @@ export function validateStoreConfigInput(raw: Record<string, unknown> | null | u
 
 export function normalizeStoreConfigPayload(raw: Record<string, unknown> | null | undefined): NormalizedStoreConfig {
   const src = raw || {};
-  const storeName = String(src.store_name ?? 'MI ALMACÉN').trim() || 'MI ALMACÉN';
+  const storeName = String(src.store_name ?? 'NEXORA POS').trim() || 'NEXORA POS';
   const widthRaw = Number(src.ticket_width_mm);
   const ticketWidth: 58 | 80 = widthRaw === 58 ? 58 : 80;
   const updatedAtRaw = typeof src.updated_at === 'string' && src.updated_at.trim()

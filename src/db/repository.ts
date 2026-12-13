@@ -35,7 +35,7 @@ import { idbGet, idbGetAll, idbPut } from './indexedDb';
 
 const DEFAULT_SETTINGS: StoreSettings = {
   id: 'default',
-  store_name: 'MI ALMACÉN',
+  store_name: 'NEXORA POS',
   address: '',
   phone: '',
   cuit_internal: '',
