@@ -174,6 +174,7 @@ test('A. Clientes y proveedores: creación, modificación, compras/pagos y pull 
       nombre: `Cliente Editado ${RUN_ID}`,
       limite_credito: 75000,
       notas: 'Actualizado',
+      expected_version: 1,
     },
   });
   assert.equal(cUpdate.status, 200);
@@ -759,4 +760,244 @@ test('9. P2.2: Emisión segura de tickets WebSocket de un solo uso contra backen
   assert.ok(t1.data.ticket && t2.data.ticket);
   assert.notEqual(t1.data.ticket, t2.data.ticket);
   assert.equal(t1.data.expires_in_ms, 30000);
+});
+
+
+test('10. Remediación H-02, H-03, H-04 y H-05 en PostgreSQL 16 real', async () => {
+  // H-05: Update de cliente y proveedor sin expected_version debe devolver 400 EXPECTED_VERSION_REQUIRED
+  const cliNoVer = await api('/api/clientes', {
+    method: 'POST',
+    token: tokens.admin,
+    body: {
+      id: state.customerId,
+      nombre: `Cliente Sin Version ${RUN_ID}`,
+      limite_credito: 75000,
+    },
+  });
+  assert.equal(cliNoVer.status, 400);
+  assert.equal(cliNoVer.data.code, 'EXPECTED_VERSION_REQUIRED');
+
+  const supNoVer = await api('/api/proveedores', {
+    method: 'POST',
+    token: tokens.admin,
+    body: {
+      id: state.supplierId,
+      nombre: `Proveedor Sin Version ${RUN_ID}`,
+    },
+  });
+  assert.equal(supNoVer.status, 400);
+  assert.equal(supNoVer.data.code, 'EXPECTED_VERSION_REQUIRED');
+
+  // H-02: dias_vencimiento=15 calcula fecha_vencimiento = creado_en_cliente + 15 días en sync_venta
+  const cliDue15Id = crypto.randomUUID();
+  const c15 = await api('/api/clientes', {
+    method: 'POST',
+    token: tokens.admin,
+    body: {
+      id: cliDue15Id,
+      nombre: `Cliente Vencimiento 15 ${RUN_ID}`,
+      limite_credito: 100000,
+      dias_vencimiento: 15,
+    },
+  });
+  assert.equal(c15.status, 200);
+  assert.equal(Number(c15.data.dias_vencimiento), 15);
+
+  const sale15ClientTime = '2026-12-10T15:00:00.000-03:00';
+  const sale15TxId = `${RUN_ID}_cc_due15`;
+  const s15 = await api('/api/rpc/sync_venta', {
+    method: 'POST',
+    token: tokens.cajero,
+    body: {
+      id: crypto.randomUUID(),
+      client_tx_id: sale15TxId,
+      numero_comprobante: `V-DUE15-${RUN_ID}`,
+      cliente_id: cliDue15Id,
+      subtotal: 1500,
+      descuento: 0,
+      total: 1500,
+      costo_total: 900,
+      estado: 'completed',
+      device_id: 'term-ci-1',
+      usuario_nombre: 'Test cajero',
+      creado_en_cliente: sale15ClientTime,
+      items: [
+        {
+          producto_id: state.productId,
+          producto_nombre: `Producto P1.1 ${RUN_ID}`,
+          cantidad: 1,
+          precio_unitario: 1500,
+          costo_unitario: 900,
+          subtotal: 1500,
+        },
+      ],
+      pagos: [{ metodo: 'cuenta_corriente', monto: 1500 }],
+    },
+  });
+  assert.equal(s15.status, 200);
+
+  // H-02: dias_vencimiento=0 deja fecha_vencimiento en NULL
+  const cliDue0Id = crypto.randomUUID();
+  const c0 = await api('/api/clientes', {
+    method: 'POST',
+    token: tokens.admin,
+    body: {
+      id: cliDue0Id,
+      nombre: `Cliente Sin Vencimiento ${RUN_ID}`,
+      limite_credito: 100000,
+      dias_vencimiento: 0,
+    },
+  });
+  assert.equal(c0.status, 200);
+  assert.equal(Number(c0.data.dias_vencimiento), 0);
+
+  const s0 = await api('/api/rpc/sync_venta', {
+    method: 'POST',
+    token: tokens.cajero,
+    body: {
+      id: crypto.randomUUID(),
+      client_tx_id: `${RUN_ID}_cc_due0`,
+      numero_comprobante: `V-DUE0-${RUN_ID}`,
+      cliente_id: cliDue0Id,
+      subtotal: 1500,
+      descuento: 0,
+      total: 1500,
+      costo_total: 900,
+      estado: 'completed',
+      device_id: 'term-ci-1',
+      usuario_nombre: 'Test cajero',
+      creado_en_cliente: sale15ClientTime,
+      items: [
+        {
+          producto_id: state.productId,
+          producto_nombre: `Producto P1.1 ${RUN_ID}`,
+          cantidad: 1,
+          precio_unitario: 1500,
+          costo_unitario: 900,
+          subtotal: 1500,
+        },
+      ],
+      pagos: [{ metodo: 'cuenta_corriente', monto: 1500 }],
+    },
+  });
+  assert.equal(s0.status, 200);
+
+  // H-04: Venta a las 22:30 hora Argentina (-03:00, es decir 01:30Z del día siguiente UTC) debe aparecer en el reporte del 2026-12-10
+  const saleLateArtTxId = `${RUN_ID}_late_art`;
+  const saleLateArt = await api('/api/rpc/sync_venta', {
+    method: 'POST',
+    token: tokens.cajero,
+    body: {
+      id: crypto.randomUUID(),
+      client_tx_id: saleLateArtTxId,
+      numero_comprobante: `V-ART-${RUN_ID}`,
+      subtotal: 500,
+      descuento: 0,
+      total: 500,
+      costo_total: 300,
+      estado: 'completed',
+      device_id: 'term-ci-1',
+      usuario_nombre: 'Test cajero',
+      creado_en_cliente: '2026-12-10T22:30:00.000-03:00',
+      items: [
+        {
+          producto_id: state.productId,
+          producto_nombre: `Producto P1.1 ${RUN_ID}`,
+          cantidad: 1,
+          precio_unitario: 500,
+          costo_unitario: 300,
+          subtotal: 500,
+        },
+      ],
+      pagos: [{ metodo: 'efectivo', monto: 500 }],
+    },
+  });
+  assert.equal(saleLateArt.status, 200);
+
+  const rep = await api('/api/reportes/consolidado?desde=2026-12-10&hasta=2026-12-10', {
+    token: tokens.admin,
+  });
+  assert.equal(rep.status, 200);
+  const mov15 = rep.data.movimientos_cuenta_corriente.find((m) => m.client_tx_id === `${sale15TxId}_cc_charge`);
+  assert.ok(mov15, 'Debe existir movimiento cc_charge con dias_vencimiento=15');
+  assert.ok(mov15.fecha_vencimiento, 'fecha_vencimiento no debe ser null cuando dias_vencimiento=15');
+  const diffDays = Math.round((new Date(mov15.fecha_vencimiento).getTime() - new Date(sale15ClientTime).getTime()) / 86400000);
+  assert.equal(diffDays, 15);
+
+  const mov0 = rep.data.movimientos_cuenta_corriente.find((m) => m.client_tx_id === `${RUN_ID}_cc_due0_cc_charge`);
+  assert.ok(mov0, 'Debe existir movimiento cc_charge con dias_vencimiento=0');
+  assert.equal(mov0.fecha_vencimiento, null);
+
+  assert.ok(
+    rep.data.ventas.some((v) => v.client_tx_id === saleLateArtTxId),
+    'Venta de las 22:30 -03:00 debe figurar en el día argentino 2026-12-10'
+  );
+
+  // H-04: fechas inválidas y rango invertido -> 400
+  const repInvalidDate = await api('/api/reportes/consolidado?desde=2026-02-30', { token: tokens.admin });
+  assert.equal(repInvalidDate.status, 400);
+  const repReversed = await api('/api/reportes/consolidado?desde=2026-12-11&hasta=2026-12-10', { token: tokens.admin });
+  assert.equal(repReversed.status, 400);
+
+  // H-03: updated_since inválido -> 400 y paginación determinística en /productos/sync
+  const badSince = await api('/api/productos/sync?updated_since=fecha-invalida', { token: tokens.cajero });
+  assert.equal(badSince.status, 400);
+
+  const badSinceType = await api('/api/productos/sync?updated_since=2026-12-10T00:00:00Z&updated_since=2026-12-11T00:00:00Z', {
+    token: tokens.cajero,
+  });
+  assert.equal(badSinceType.status, 400);
+
+  // H-03: /reportes/consolidado expone pagination y permite paginar por entidad sin truncamiento silencioso
+  assert.ok(rep.data.pagination, 'Debe incluir metadatos pagination en /reportes/consolidado');
+  assert.equal(typeof rep.data.pagination.any_has_more, 'boolean');
+  const repPaged = await api('/api/reportes/consolidado?desde=2026-12-10&hasta=2026-12-10&limit=1&offset=0&entidad=ventas', {
+    token: tokens.admin,
+  });
+  assert.equal(repPaged.status, 200);
+  assert.equal(repPaged.data.ventas.length, 1);
+  assert.equal(repPaged.data.pagination.has_more.ventas, true);
+  assert.equal(repPaged.data.pagination.any_has_more, true);
+  assert.ok(repPaged.data.pagination.next_cursor?.ventas?.cursor_ts, 'Debe incluir cursor_ts en next_cursor.ventas');
+  assert.ok(repPaged.data.pagination.next_cursor?.ventas?.cursor_id, 'Debe incluir cursor_id en next_cursor.ventas');
+
+  const repCursorPage2 = await api(
+    `/api/reportes/consolidado?desde=2026-12-10&hasta=2026-12-10&limit=1&entidad=ventas&cursor_ts=${encodeURIComponent(repPaged.data.pagination.next_cursor.ventas.cursor_ts)}&cursor_id=${encodeURIComponent(repPaged.data.pagination.next_cursor.ventas.cursor_id)}`,
+    { token: tokens.admin }
+  );
+  assert.equal(repCursorPage2.status, 200);
+  assert.equal(repCursorPage2.data.ventas.length, 1);
+  assert.notEqual(repCursorPage2.data.ventas[0].id, repPaged.data.ventas[0].id, 'La página 2 por cursor keyset no debe repetir la venta de página 1');
+
+  const repBadCursor = await api(
+    `/api/reportes/consolidado?limit=1&cursor_ts=${encodeURIComponent(repPaged.data.pagination.next_cursor.ventas.cursor_ts)}&cursor_id=${encodeURIComponent(repPaged.data.pagination.next_cursor.ventas.cursor_id)}`,
+    { token: tokens.admin }
+  );
+  assert.equal(repBadCursor.status, 400);
+
+  const prod2Id = crypto.randomUUID();
+  const p2Create = await api('/api/productos', {
+    method: 'POST',
+    token: tokens.admin,
+    body: {
+      id: prod2Id,
+      codigo: `COD2-${RUN_ID}`,
+      nombre: `Producto Paginado ${RUN_ID}`,
+      precio_costo: 100,
+      precio_venta: 200,
+      stock_actual: 5,
+    },
+  });
+  assert.equal(p2Create.status, 200);
+
+  const page1 = await api('/api/productos/sync?limit=1&offset=0', { token: tokens.cajero });
+  assert.equal(page1.status, 200);
+  assert.equal(page1.data.products.length, 1);
+  assert.equal(page1.data.has_more, true);
+  assert.equal(page1.data.next_offset, 1);
+
+  const page2 = await api('/api/productos/sync?limit=1&offset=1', { token: tokens.cajero });
+  assert.equal(page2.status, 200);
+  assert.equal(page2.data.products.length, 1);
+  assert.notEqual(page1.data.products[0].id, page2.data.products[0].id);
 });

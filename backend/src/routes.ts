@@ -85,6 +85,267 @@ function clearAuthFailures(req: Request): void {
   authRateLimiter.clear(key);
 }
 
+const DEFAULT_SYNC_LIMIT = 1000;
+const MAX_SYNC_LIMIT = 5000;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export const CONSOLIDATED_REPORT_ENTITIES = [
+  'ventas',
+  'devoluciones',
+  'compras',
+  'sesiones_caja',
+  'movimientos_caja',
+  'movimientos_inventario',
+  'movimientos_proveedor',
+  'movimientos_cuenta_corriente',
+] as const;
+
+export type ConsolidatedReportEntity = (typeof CONSOLIDATED_REPORT_ENTITIES)[number];
+
+export function parseSyncParams(query: Record<string, unknown>): {
+  updatedSince: string;
+  limit: number;
+  offset: number;
+  afterTs: string | null;
+  afterId: string | null;
+  error?: string;
+} {
+  if (query.updated_since !== undefined && query.updated_since !== null) {
+    if (typeof query.updated_since !== 'string') {
+      return {
+        updatedSince: '',
+        limit: DEFAULT_SYNC_LIMIT,
+        offset: 0,
+        afterTs: null,
+        afterId: null,
+        error: 'Parámetro updated_since inválido. Debe ser una cadena ISO 8601 válida.',
+      };
+    }
+  }
+  const rawSince = typeof query.updated_since === 'string' ? query.updated_since.trim() : '';
+  if (rawSince) {
+    const parsed = new Date(rawSince);
+    if (Number.isNaN(parsed.getTime())) {
+      return {
+        updatedSince: '',
+        limit: DEFAULT_SYNC_LIMIT,
+        offset: 0,
+        afterTs: null,
+        afterId: null,
+        error: 'Parámetro updated_since inválido. Debe ser una fecha ISO 8601 válida.',
+      };
+    }
+  }
+
+  let limit = DEFAULT_SYNC_LIMIT;
+  if (query.limit !== undefined && query.limit !== null) {
+    if (typeof query.limit !== 'string' && typeof query.limit !== 'number') {
+      return {
+        updatedSince: rawSince,
+        limit: DEFAULT_SYNC_LIMIT,
+        offset: 0,
+        afterTs: null,
+        afterId: null,
+        error: 'Parámetro limit inválido. Debe ser un entero mayor o igual a 1.',
+      };
+    }
+    if (String(query.limit).trim() !== '') {
+      const rawLimit = Number(query.limit);
+      if (!Number.isInteger(rawLimit) || rawLimit < 1) {
+        return {
+          updatedSince: rawSince,
+          limit: DEFAULT_SYNC_LIMIT,
+          offset: 0,
+          afterTs: null,
+          afterId: null,
+          error: 'Parámetro limit inválido. Debe ser un entero mayor o igual a 1.',
+        };
+      }
+      limit = Math.min(rawLimit, MAX_SYNC_LIMIT);
+    }
+  }
+
+  let offset = 0;
+  if (query.offset !== undefined && query.offset !== null) {
+    if (typeof query.offset !== 'string' && typeof query.offset !== 'number') {
+      return {
+        updatedSince: rawSince,
+        limit,
+        offset: 0,
+        afterTs: null,
+        afterId: null,
+        error: 'Parámetro offset inválido. Debe ser un entero mayor o igual a 0.',
+      };
+    }
+    if (String(query.offset).trim() !== '') {
+      const rawOffset = Number(query.offset);
+      if (!Number.isInteger(rawOffset) || rawOffset < 0) {
+        return {
+          updatedSince: rawSince,
+          limit,
+          offset: 0,
+          afterTs: null,
+          afterId: null,
+          error: 'Parámetro offset inválido. Debe ser un entero mayor o igual a 0.',
+        };
+      }
+      offset = rawOffset;
+    }
+  }
+
+  let afterTs: string | null = null;
+  let afterId: string | null = null;
+  const hasAfterTs = query.after_ts !== undefined && query.after_ts !== null && String(query.after_ts).trim() !== '';
+  const hasAfterId = query.after_id !== undefined && query.after_id !== null && String(query.after_id).trim() !== '';
+  if (hasAfterTs !== hasAfterId) {
+    return {
+      updatedSince: rawSince,
+      limit,
+      offset,
+      afterTs: null,
+      afterId: null,
+      error: 'Los parámetros after_ts y after_id deben enviarse juntos.',
+    };
+  }
+  if (hasAfterTs && hasAfterId) {
+    if (typeof query.after_ts !== 'string' || Number.isNaN(new Date(query.after_ts.trim()).getTime())) {
+      return {
+        updatedSince: rawSince,
+        limit,
+        offset,
+        afterTs: null,
+        afterId: null,
+        error: 'Parámetro after_ts inválido.',
+      };
+    }
+    if (typeof query.after_id !== 'string' || !UUID_RE.test(query.after_id.trim())) {
+      return {
+        updatedSince: rawSince,
+        limit,
+        offset,
+        afterTs: null,
+        afterId: null,
+        error: 'Parámetro after_id inválido.',
+      };
+    }
+    afterTs = query.after_ts.trim();
+    afterId = query.after_id.trim();
+  }
+
+  return { updatedSince: rawSince, limit, offset, afterTs, afterId };
+}
+
+export function parseReportPaginationParams(query: Record<string, unknown>): {
+  limit: number;
+  offset: number;
+  entidad: ConsolidatedReportEntity | null;
+  cursorTs: string | null;
+  cursorId: string | null;
+  error?: string;
+} {
+  let limit = MAX_SYNC_LIMIT;
+  if (query.limit !== undefined && query.limit !== null) {
+    if (typeof query.limit !== 'string' && typeof query.limit !== 'number') {
+      return { limit: MAX_SYNC_LIMIT, offset: 0, entidad: null, cursorTs: null, cursorId: null, error: 'Parámetro limit inválido.' };
+    }
+    if (String(query.limit).trim() !== '') {
+      const n = Number(query.limit);
+      if (!Number.isInteger(n) || n < 1) {
+        return { limit: MAX_SYNC_LIMIT, offset: 0, entidad: null, cursorTs: null, cursorId: null, error: 'Parámetro limit inválido. Debe ser entero >= 1.' };
+      }
+      limit = Math.min(n, MAX_SYNC_LIMIT);
+    }
+  }
+
+  let offset = 0;
+  if (query.offset !== undefined && query.offset !== null) {
+    if (typeof query.offset !== 'string' && typeof query.offset !== 'number') {
+      return { limit, offset: 0, entidad: null, cursorTs: null, cursorId: null, error: 'Parámetro offset inválido.' };
+    }
+    if (String(query.offset).trim() !== '') {
+      const n = Number(query.offset);
+      if (!Number.isInteger(n) || n < 0) {
+        return { limit, offset: 0, entidad: null, cursorTs: null, cursorId: null, error: 'Parámetro offset inválido. Debe ser entero >= 0.' };
+      }
+      offset = n;
+    }
+  }
+
+  let entidad: ConsolidatedReportEntity | null = null;
+  if (query.entidad !== undefined && query.entidad !== null) {
+    if (typeof query.entidad !== 'string') {
+      return { limit, offset, entidad: null, cursorTs: null, cursorId: null, error: 'Parámetro entidad inválido.' };
+    }
+    const rawEnt = query.entidad.trim();
+    if (rawEnt) {
+      if (!(CONSOLIDATED_REPORT_ENTITIES as readonly string[]).includes(rawEnt)) {
+        return { limit, offset, entidad: null, cursorTs: null, cursorId: null, error: `Parámetro entidad inválido: ${rawEnt}.` };
+      }
+      entidad = rawEnt as ConsolidatedReportEntity;
+    }
+  }
+
+  let cursorTs: string | null = null;
+  let cursorId: string | null = null;
+  const rawCursorTs = query.cursor_ts;
+  const rawCursorId = query.cursor_id;
+  if (rawCursorTs !== undefined && rawCursorTs !== null && typeof rawCursorTs !== 'string') {
+    return { limit, offset, entidad, cursorTs: null, cursorId: null, error: 'Parámetro cursor_ts inválido.' };
+  }
+  if (rawCursorId !== undefined && rawCursorId !== null && typeof rawCursorId !== 'string') {
+    return { limit, offset, entidad, cursorTs: null, cursorId: null, error: 'Parámetro cursor_id inválido.' };
+  }
+  const hasCursorTs = typeof rawCursorTs === 'string' && rawCursorTs.trim() !== '';
+  const hasCursorId = typeof rawCursorId === 'string' && rawCursorId.trim() !== '';
+  if (hasCursorTs !== hasCursorId) {
+    return { limit, offset, entidad, cursorTs: null, cursorId: null, error: 'Los parámetros cursor_ts y cursor_id deben enviarse juntos.' };
+  }
+  if (hasCursorTs && hasCursorId) {
+    if (!entidad) {
+      return { limit, offset, entidad, cursorTs: null, cursorId: null, error: 'Los parámetros cursor_ts y cursor_id requieren especificar entidad.' };
+    }
+    if (offset > 0) {
+      return { limit, offset, entidad, cursorTs: null, cursorId: null, error: 'No se puede combinar cursor_ts/cursor_id con offset mayor a 0.' };
+    }
+    const trimmedTs = (rawCursorTs as string).trim();
+    const trimmedId = (rawCursorId as string).trim();
+    if (Number.isNaN(new Date(trimmedTs).getTime())) {
+      return { limit, offset, entidad, cursorTs: null, cursorId: null, error: 'Parámetro cursor_ts inválido.' };
+    }
+    if (!UUID_RE.test(trimmedId)) {
+      return { limit, offset, entidad, cursorTs: null, cursorId: null, error: 'Parámetro cursor_id inválido.' };
+    }
+    cursorTs = trimmedTs;
+    cursorId = trimmedId;
+  }
+
+  return { limit, offset, entidad, cursorTs, cursorId };
+}
+
+export function parseArgentinaDateBoundary(
+  raw: unknown,
+  endOfDay: boolean
+): { value: string | null; error?: string } {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return { value: null };
+  }
+  const s = raw.trim();
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+  if (!match) {
+    return { value: null, error: 'Formato de fecha inválido. Use YYYY-MM-DD.' };
+  }
+  const y = Number(match[1]);
+  const m = Number(match[2]);
+  const d = Number(match[3]);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) {
+    return { value: null, error: `Fecha de calendario inválida: ${s}.` };
+  }
+  return {
+    value: `${s}T${endOfDay ? '23:59:59.999' : '00:00:00.000'}-03:00`,
+  };
+}
+
 const VALID_ROLES: PosRole[] = ['admin', 'encargado', 'cajero', 'repositor', 'auditor'];
 
 const ROLE_MATRIX: Record<PosRole, {
@@ -561,33 +822,64 @@ router.get('/productos/sync', requireAuth, asyncHandler(async (req, res) => {
   const user = (req as Request & { user: AuthUser }).user;
   const perms = ROLE_MATRIX[user.rol];
   const canSeeCost = Boolean(perms?.canReadCostPrice);
-  const updatedSince = typeof req.query.updated_since === 'string' ? req.query.updated_since.trim() : '';
+  const syncParams = parseSyncParams(req.query as Record<string, unknown>);
+  if (syncParams.error) {
+    res.status(400).json({ error: syncParams.error });
+    return;
+  }
+  const { updatedSince, limit, offset, afterTs, afterId } = syncParams;
 
   const { rows: timeRows } = await pool.query('SELECT now() AS server_time');
   const serverTime = timeRows[0].server_time;
 
+  const effOffset = afterTs && afterId ? 0 : offset;
   const { rows } = updatedSince
     ? await pool.query(
-        "SELECT * FROM productos WHERE actualizado_en >= ($1::timestamptz - interval '5 seconds') ORDER BY actualizado_en ASC",
-        [updatedSince]
+        `SELECT * FROM productos
+         WHERE actualizado_en >= ($1::timestamptz - interval '5 seconds')
+           AND ($2::timestamptz IS NULL OR (actualizado_en, id) > ($2::timestamptz, $3::uuid))
+         ORDER BY actualizado_en ASC, id ASC
+         LIMIT $4 OFFSET $5`,
+        [updatedSince, afterTs, afterId, limit + 1, effOffset]
       )
-    : await pool.query('SELECT * FROM productos ORDER BY nombre ASC');
+    : await pool.query(
+        `SELECT * FROM productos
+         WHERE ($1::timestamptz IS NULL OR (actualizado_en, id) > ($1::timestamptz, $2::uuid))
+         ORDER BY actualizado_en ASC, id ASC
+         LIMIT $3 OFFSET $4`,
+        [afterTs, afterId, limit + 1, effOffset]
+      );
 
+  const hasMore = rows.length > limit;
+  const pageRows = hasMore ? rows.slice(0, limit) : rows;
+  const lastRow = pageRows.length > 0 ? pageRows[pageRows.length - 1] : null;
   const sanitized = canSeeCost
-    ? rows
-    : rows.map((row) => ({ ...row, precio_costo: null, margen_porcentaje: null, recargo_porcentaje: null }));
-  res.json({ server_time: serverTime, products: sanitized });
+    ? pageRows
+    : pageRows.map((row) => ({ ...row, precio_costo: null, margen_porcentaje: null, recargo_porcentaje: null }));
+  res.json({
+    server_time: serverTime,
+    products: sanitized,
+    has_more: hasMore,
+    next_offset: hasMore ? offset + limit : null,
+    next_cursor: hasMore && lastRow ? { after_ts: lastRow.actualizado_en, after_id: lastRow.id } : null,
+  });
 }));
 
 router.get('/ventas/sync', requireAuth, requireRoles('admin', 'encargado', 'cajero', 'auditor'), asyncHandler(async (req, res) => {
   const user = (req as Request & { user: AuthUser }).user;
   const perms = ROLE_MATRIX[user.rol];
   const canSeeCost = Boolean(perms?.canReadCostPrice);
-  const updatedSince = typeof req.query.updated_since === 'string' ? req.query.updated_since.trim() : '';
+  const syncParams = parseSyncParams(req.query as Record<string, unknown>);
+  if (syncParams.error) {
+    res.status(400).json({ error: syncParams.error });
+    return;
+  }
+  const { updatedSince, limit, offset, afterTs, afterId } = syncParams;
 
   const { rows: timeRows } = await pool.query('SELECT now() AS server_time');
   const serverTime = timeRows[0].server_time;
 
+  const effOffset = afterTs && afterId ? 0 : offset;
   const { rows } = updatedSince
     ? await pool.query(
         `SELECT v.*,
@@ -595,66 +887,123 @@ router.get('/ventas/sync', requireAuth, requireRoles('admin', 'encargado', 'caje
                 COALESCE((SELECT json_agg(vp) FROM venta_pagos vp WHERE vp.venta_id = v.id), '[]'::json) AS pagos
          FROM ventas v
          WHERE v.sincronizado_en >= ($1::timestamptz - interval '5 seconds')
-         ORDER BY v.sincronizado_en ASC`,
-        [updatedSince]
+           AND ($2::timestamptz IS NULL OR (v.sincronizado_en, v.id) > ($2::timestamptz, $3::uuid))
+         ORDER BY v.sincronizado_en ASC, v.id ASC
+         LIMIT $4 OFFSET $5`,
+        [updatedSince, afterTs, afterId, limit + 1, effOffset]
       )
     : await pool.query(
         `SELECT v.*,
                 COALESCE((SELECT json_agg(vi) FROM venta_items vi WHERE vi.venta_id = v.id), '[]'::json) AS items,
                 COALESCE((SELECT json_agg(vp) FROM venta_pagos vp WHERE vp.venta_id = v.id), '[]'::json) AS pagos
          FROM ventas v
-         ORDER BY v.creado_en_cliente DESC`
+         WHERE ($1::timestamptz IS NULL OR (v.sincronizado_en, v.id) > ($1::timestamptz, $2::uuid))
+         ORDER BY v.sincronizado_en ASC, v.id ASC
+         LIMIT $3 OFFSET $4`,
+        [afterTs, afterId, limit + 1, effOffset]
       );
 
+  const hasMore = rows.length > limit;
+  const pageRows = hasMore ? rows.slice(0, limit) : rows;
+  const lastRow = pageRows.length > 0 ? pageRows[pageRows.length - 1] : null;
   const sanitized = canSeeCost
-    ? rows
-    : rows.map((v) => ({
+    ? pageRows
+    : pageRows.map((v) => ({
         ...v,
         costo_total: null,
         items: Array.isArray(v.items)
           ? v.items.map((it: Record<string, unknown>) => ({ ...it, costo_unitario: null }))
           : [],
       }));
-  res.json({ server_time: serverTime, sales: sanitized });
+  res.json({
+    server_time: serverTime,
+    sales: sanitized,
+    has_more: hasMore,
+    next_offset: hasMore ? offset + limit : null,
+    next_cursor: hasMore && lastRow ? { after_ts: lastRow.sincronizado_en, after_id: lastRow.id } : null,
+  });
 }));
 
 router.get('/caja/sesiones/sync', requireAuth, requireRoles('admin', 'encargado', 'cajero', 'auditor'), asyncHandler(async (req, res) => {
-  const updatedSince = typeof req.query.updated_since === 'string' ? req.query.updated_since.trim() : '';
+  const syncParams = parseSyncParams(req.query as Record<string, unknown>);
+  if (syncParams.error) {
+    res.status(400).json({ error: syncParams.error });
+    return;
+  }
+  const { updatedSince, limit, offset, afterTs, afterId } = syncParams;
   const { rows: timeRows } = await pool.query('SELECT now() AS server_time');
   const serverTime = timeRows[0].server_time;
 
+  const effOffset = afterTs && afterId ? 0 : offset;
   const { rows } = updatedSince
     ? await pool.query(
         `SELECT * FROM sesiones_caja
          WHERE COALESCE(cerrada_en, abierta_en) >= ($1::timestamptz - interval '5 seconds')
-         ORDER BY COALESCE(cerrada_en, abierta_en) ASC`,
-        [updatedSince]
+           AND ($2::timestamptz IS NULL OR (COALESCE(cerrada_en, abierta_en), id) > ($2::timestamptz, $3::uuid))
+         ORDER BY COALESCE(cerrada_en, abierta_en) ASC, id ASC
+         LIMIT $4 OFFSET $5`,
+        [updatedSince, afterTs, afterId, limit + 1, effOffset]
       )
-    : await pool.query('SELECT * FROM sesiones_caja ORDER BY abierta_en DESC');
+    : await pool.query(
+        `SELECT * FROM sesiones_caja
+         WHERE ($1::timestamptz IS NULL OR (COALESCE(cerrada_en, abierta_en), id) > ($1::timestamptz, $2::uuid))
+         ORDER BY COALESCE(cerrada_en, abierta_en) ASC, id ASC
+         LIMIT $3 OFFSET $4`,
+        [afterTs, afterId, limit + 1, effOffset]
+      );
 
-  res.json({ server_time: serverTime, cash_sessions: rows });
+  const hasMore = rows.length > limit;
+  const pageRows = hasMore ? rows.slice(0, limit) : rows;
+  const lastRow = pageRows.length > 0 ? pageRows[pageRows.length - 1] : null;
+  res.json({
+    server_time: serverTime,
+    cash_sessions: pageRows,
+    has_more: hasMore,
+    next_offset: hasMore ? offset + limit : null,
+    next_cursor: hasMore && lastRow ? { after_ts: lastRow.cerrada_en || lastRow.abierta_en, after_id: lastRow.id } : null,
+  });
 }));
 
 router.get('/caja/movimientos/sync', requireAuth, requireRoles('admin', 'encargado', 'cajero', 'auditor'), asyncHandler(async (req, res) => {
-  const updatedSince = typeof req.query.updated_since === 'string' ? req.query.updated_since.trim() : '';
+  const syncParams = parseSyncParams(req.query as Record<string, unknown>);
+  if (syncParams.error) {
+    res.status(400).json({ error: syncParams.error });
+    return;
+  }
+  const { updatedSince, limit, offset, afterTs, afterId } = syncParams;
   const { rows: timeRows } = await pool.query('SELECT now() AS server_time');
   const serverTime = timeRows[0].server_time;
 
+  const effOffset = afterTs && afterId ? 0 : offset;
   const { rows } = updatedSince
     ? await pool.query(
         `SELECT * FROM auditoria
          WHERE entidad = 'cash_movement'
            AND creado_en >= ($1::timestamptz - interval '5 seconds')
-         ORDER BY creado_en ASC`,
-        [updatedSince]
+           AND ($2::timestamptz IS NULL OR (creado_en, id) > ($2::timestamptz, $3::uuid))
+         ORDER BY creado_en ASC, id ASC
+         LIMIT $4 OFFSET $5`,
+        [updatedSince, afterTs, afterId, limit + 1, effOffset]
       )
     : await pool.query(
         `SELECT * FROM auditoria
          WHERE entidad = 'cash_movement'
-         ORDER BY creado_en ASC`
+           AND ($1::timestamptz IS NULL OR (creado_en, id) > ($1::timestamptz, $2::uuid))
+         ORDER BY creado_en ASC, id ASC
+         LIMIT $3 OFFSET $4`,
+        [afterTs, afterId, limit + 1, effOffset]
       );
 
-  res.json({ server_time: serverTime, cash_movements: rows });
+  const hasMore = rows.length > limit;
+  const pageRows = hasMore ? rows.slice(0, limit) : rows;
+  const lastRow = pageRows.length > 0 ? pageRows[pageRows.length - 1] : null;
+  res.json({
+    server_time: serverTime,
+    cash_movements: pageRows,
+    has_more: hasMore,
+    next_offset: hasMore ? offset + limit : null,
+    next_cursor: hasMore && lastRow ? { after_ts: lastRow.creado_en, after_id: lastRow.id } : null,
+  });
 }));
 
 router.post('/productos', requireAuth, requireRoles('admin', 'encargado'), asyncHandler(async (req, res) => {
@@ -832,7 +1181,7 @@ router.post('/rpc/sync_venta', requireAuth, requireRoles('admin', 'encargado', '
     let creditConflict: Record<string, unknown> | null = null;
     if (creditPaid > 0 && v.cliente_id) {
       const { rows: cliRows } = await client.query(
-        'SELECT id, nombre, saldo_actual, limite_credito, activo FROM clientes WHERE id = $1::uuid FOR UPDATE',
+        'SELECT id, nombre, saldo_actual, limite_credito, dias_vencimiento, activo FROM clientes WHERE id = $1::uuid FOR UPDATE',
         [v.cliente_id]
       );
       if (cliRows.length > 0) {
@@ -840,6 +1189,9 @@ router.post('/rpc/sync_venta', requireAuth, requireRoles('admin', 'encargado', '
         const prevBal = Number(cli.saldo_actual) || 0;
         const newBal = Number((prevBal + creditPaid).toFixed(2));
         const limit = Number(cli.limite_credito) || 0;
+        const dueDays = cli.dias_vencimiento !== undefined && cli.dias_vencimiento !== null
+          ? Math.max(0, Math.round(Number(cli.dias_vencimiento) || 0))
+          : 30;
         if (!cli.activo || newBal > limit + 0.01) {
           creditConflict = {
             cliente_id: cli.id,
@@ -850,8 +1202,12 @@ router.post('/rpc/sync_venta', requireAuth, requireRoles('admin', 'encargado', '
           };
         }
         const { rows: ccIns } = await client.query(
-          `INSERT INTO movimientos_cuenta_corriente (client_tx_id, cliente_id, tipo, monto, saldo_anterior, saldo_nuevo, metodo_pago, venta_id, sesion_caja_id, motivo, device_id, usuario_nombre, creado_en_cliente)
-           VALUES ($1, $2::uuid, 'charge', $3, $4, $5, 'cuenta_corriente', $6::uuid, $7::uuid, $8, $9, $10, COALESCE($11::timestamptz, now()))
+          `INSERT INTO movimientos_cuenta_corriente (client_tx_id, cliente_id, tipo, monto, saldo_anterior, saldo_nuevo, metodo_pago, venta_id, sesion_caja_id, motivo, fecha_vencimiento, device_id, usuario_nombre, creado_en_cliente)
+           VALUES (
+             $1, $2::uuid, 'charge', $3, $4, $5, 'cuenta_corriente', $6::uuid, $7::uuid, $8,
+             CASE WHEN $12::int > 0 THEN COALESCE($11::timestamptz, now()) + make_interval(days => $12::int) ELSE NULL END,
+             $9, $10, COALESCE($11::timestamptz, now())
+           )
            ON CONFLICT (client_tx_id) DO NOTHING
            RETURNING id`,
           [
@@ -866,6 +1222,7 @@ router.post('/rpc/sync_venta', requireAuth, requireRoles('admin', 'encargado', '
             v.device_id || '',
             v.usuario_nombre || 'Cajero',
             v.creado_en_cliente || null,
+            dueDays,
           ]
         );
         if (ccIns.length > 0) {
@@ -2284,18 +2641,43 @@ router.get('/proveedores', requireAuth, requireRoles('admin', 'encargado', 'audi
 }));
 
 router.get('/proveedores/sync', requireAuth, requireRoles('admin', 'encargado', 'auditor'), asyncHandler(async (req, res) => {
-  const updatedSince = typeof req.query.updated_since === 'string' ? req.query.updated_since.trim() : '';
+  const syncParams = parseSyncParams(req.query as Record<string, unknown>);
+  if (syncParams.error) {
+    res.status(400).json({ error: syncParams.error });
+    return;
+  }
+  const { updatedSince, limit, offset, afterTs, afterId } = syncParams;
   const { rows: timeRows } = await pool.query('SELECT now() AS server_time');
   const serverTime = timeRows[0].server_time;
 
+  const effOffset = afterTs && afterId ? 0 : offset;
   const { rows } = updatedSince
     ? await pool.query(
-        "SELECT * FROM proveedores WHERE actualizado_en >= ($1::timestamptz - interval '5 seconds') ORDER BY actualizado_en ASC",
-        [updatedSince]
+        `SELECT * FROM proveedores
+         WHERE actualizado_en >= ($1::timestamptz - interval '5 seconds')
+           AND ($2::timestamptz IS NULL OR (actualizado_en, id) > ($2::timestamptz, $3::uuid))
+         ORDER BY actualizado_en ASC, id ASC
+         LIMIT $4 OFFSET $5`,
+        [updatedSince, afterTs, afterId, limit + 1, effOffset]
       )
-    : await pool.query('SELECT * FROM proveedores ORDER BY nombre ASC');
+    : await pool.query(
+        `SELECT * FROM proveedores
+         WHERE ($1::timestamptz IS NULL OR (actualizado_en, id) > ($1::timestamptz, $2::uuid))
+         ORDER BY actualizado_en ASC, id ASC
+         LIMIT $3 OFFSET $4`,
+        [afterTs, afterId, limit + 1, effOffset]
+      );
 
-  res.json({ server_time: serverTime, suppliers: rows });
+  const hasMore = rows.length > limit;
+  const pageRows = hasMore ? rows.slice(0, limit) : rows;
+  const lastRow = pageRows.length > 0 ? pageRows[pageRows.length - 1] : null;
+  res.json({
+    server_time: serverTime,
+    suppliers: pageRows,
+    has_more: hasMore,
+    next_offset: hasMore ? offset + limit : null,
+    next_cursor: hasMore && lastRow ? { after_ts: lastRow.actualizado_en, after_id: lastRow.id } : null,
+  });
 }));
 
 router.post('/proveedores', requireAuth, requireRoles('admin', 'encargado'), asyncHandler(async (req, res) => {
@@ -2320,8 +2702,17 @@ router.post('/proveedores', requireAuth, requireRoles('admin', 'encargado'), asy
         [p.id]
       );
       if (curRows.length > 0) {
+        if (expectedVersion === null) {
+          await client.query('ROLLBACK');
+          res.status(400).json({
+            error: 'Se requiere expected_version para actualizar un proveedor existente.',
+            code: 'EXPECTED_VERSION_REQUIRED',
+            server_supplier: curRows[0],
+          });
+          return;
+        }
         const serverVersion = Number(curRows[0].version);
-        if (expectedVersion !== null && expectedVersion !== serverVersion) {
+        if (expectedVersion !== serverVersion) {
           await client.query('ROLLBACK');
           res.status(409).json({
             error: 'Conflicto de versión: el proveedor fue modificado desde otro terminal.',
@@ -2640,18 +3031,43 @@ router.get('/clientes', requireAuth, requireRoles('admin', 'encargado', 'cajero'
 }));
 
 router.get('/clientes/sync', requireAuth, requireRoles('admin', 'encargado', 'cajero', 'auditor'), asyncHandler(async (req, res) => {
-  const updatedSince = typeof req.query.updated_since === 'string' ? req.query.updated_since.trim() : '';
+  const syncParams = parseSyncParams(req.query as Record<string, unknown>);
+  if (syncParams.error) {
+    res.status(400).json({ error: syncParams.error });
+    return;
+  }
+  const { updatedSince, limit, offset, afterTs, afterId } = syncParams;
   const { rows: timeRows } = await pool.query('SELECT now() AS server_time');
   const serverTime = timeRows[0].server_time;
 
+  const effOffset = afterTs && afterId ? 0 : offset;
   const { rows } = updatedSince
     ? await pool.query(
-        "SELECT * FROM clientes WHERE actualizado_en >= ($1::timestamptz - interval '5 seconds') ORDER BY actualizado_en ASC",
-        [updatedSince]
+        `SELECT * FROM clientes
+         WHERE actualizado_en >= ($1::timestamptz - interval '5 seconds')
+           AND ($2::timestamptz IS NULL OR (actualizado_en, id) > ($2::timestamptz, $3::uuid))
+         ORDER BY actualizado_en ASC, id ASC
+         LIMIT $4 OFFSET $5`,
+        [updatedSince, afterTs, afterId, limit + 1, effOffset]
       )
-    : await pool.query('SELECT * FROM clientes ORDER BY nombre ASC');
+    : await pool.query(
+        `SELECT * FROM clientes
+         WHERE ($1::timestamptz IS NULL OR (actualizado_en, id) > ($1::timestamptz, $2::uuid))
+         ORDER BY actualizado_en ASC, id ASC
+         LIMIT $3 OFFSET $4`,
+        [afterTs, afterId, limit + 1, effOffset]
+      );
 
-  res.json({ server_time: serverTime, customers: rows });
+  const hasMore = rows.length > limit;
+  const pageRows = hasMore ? rows.slice(0, limit) : rows;
+  const lastRow = pageRows.length > 0 ? pageRows[pageRows.length - 1] : null;
+  res.json({
+    server_time: serverTime,
+    customers: pageRows,
+    has_more: hasMore,
+    next_offset: hasMore ? offset + limit : null,
+    next_cursor: hasMore && lastRow ? { after_ts: lastRow.actualizado_en, after_id: lastRow.id } : null,
+  });
 }));
 
 router.post('/clientes', requireAuth, requireRoles('admin', 'encargado'), asyncHandler(async (req, res) => {
@@ -2665,6 +3081,12 @@ router.post('/clientes', requireAuth, requireRoles('admin', 'encargado'), asyncH
     c.expected_version !== null &&
     Number.isFinite(Number(c.expected_version));
   const expectedVersion = hasExpectedVersion ? Number(c.expected_version) : null;
+  const diasVencimiento =
+    c.dias_vencimiento !== undefined &&
+    c.dias_vencimiento !== null &&
+    Number.isFinite(Number(c.dias_vencimiento))
+      ? Math.max(0, Math.round(Number(c.dias_vencimiento)))
+      : 30;
 
   const client = await pool.connect();
   let rows;
@@ -2676,8 +3098,17 @@ router.post('/clientes', requireAuth, requireRoles('admin', 'encargado'), asyncH
         [c.id]
       );
       if (curRows.length > 0) {
+        if (expectedVersion === null) {
+          await client.query('ROLLBACK');
+          res.status(400).json({
+            error: 'Se requiere expected_version para actualizar un cliente existente.',
+            code: 'EXPECTED_VERSION_REQUIRED',
+            server_customer: curRows[0],
+          });
+          return;
+        }
         const serverVersion = Number(curRows[0].version);
-        if (expectedVersion !== null && expectedVersion !== serverVersion) {
+        if (expectedVersion !== serverVersion) {
           await client.query('ROLLBACK');
           res.status(409).json({
             error: 'Conflicto de versión: el cliente fue modificado desde otro terminal.',
@@ -2691,8 +3122,8 @@ router.post('/clientes', requireAuth, requireRoles('admin', 'encargado'), asyncH
 
     // Nunca sobrescribir saldo_actual en actualizaciones generales de cliente
     const upsertRes = await client.query(
-      `INSERT INTO clientes (id, nombre, dni_cuit, telefono, email, direccion, limite_credito, notas, activo, version)
-       VALUES (COALESCE($1::uuid, gen_random_uuid()), $2, $3, $4, $5, $6, $7, $8, COALESCE($9, true), 1)
+      `INSERT INTO clientes (id, nombre, dni_cuit, telefono, email, direccion, limite_credito, dias_vencimiento, notas, activo, version)
+       VALUES (COALESCE($1::uuid, gen_random_uuid()), $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10, true), 1)
        ON CONFLICT (id) DO UPDATE SET
          nombre = EXCLUDED.nombre,
          dni_cuit = EXCLUDED.dni_cuit,
@@ -2700,6 +3131,7 @@ router.post('/clientes', requireAuth, requireRoles('admin', 'encargado'), asyncH
          email = EXCLUDED.email,
          direccion = EXCLUDED.direccion,
          limite_credito = EXCLUDED.limite_credito,
+         dias_vencimiento = EXCLUDED.dias_vencimiento,
          notas = EXCLUDED.notas,
          activo = EXCLUDED.activo,
          version = clientes.version + 1,
@@ -2713,6 +3145,7 @@ router.post('/clientes', requireAuth, requireRoles('admin', 'encargado'), asyncH
         c.email || '',
         c.direccion || '',
         Math.max(0, Number(c.limite_credito) || 0),
+        diasVencimiento,
         c.notas || '',
         c.activo ?? true,
       ]
@@ -2810,81 +3243,177 @@ router.get('/reportes/consolidado', requireAuth, requireRoles('admin', 'encargad
   const perms = ROLE_MATRIX[user.rol];
   const canSeeCost = Boolean(perms?.canReadCostPrice);
 
-  const desde = typeof req.query.desde === 'string' && req.query.desde.trim() ? `${req.query.desde.trim()}T00:00:00` : null;
-  const hasta = typeof req.query.hasta === 'string' && req.query.hasta.trim() ? `${req.query.hasta.trim()}T23:59:59.999` : null;
+  const desdeParsed = parseArgentinaDateBoundary(req.query.desde, false);
+  if (desdeParsed.error) {
+    res.status(400).json({ error: `Parámetro desde inválido: ${desdeParsed.error}` });
+    return;
+  }
+  const hastaParsed = parseArgentinaDateBoundary(req.query.hasta, true);
+  if (hastaParsed.error) {
+    res.status(400).json({ error: `Parámetro hasta inválido: ${hastaParsed.error}` });
+    return;
+  }
+  const desde = desdeParsed.value;
+  const hasta = hastaParsed.value;
+  if (desde && hasta && new Date(desde).getTime() > new Date(hasta).getTime()) {
+    res.status(400).json({ error: 'El rango de fechas es inválido: desde no puede ser posterior a hasta.' });
+    return;
+  }
+
+  const pageParams = parseReportPaginationParams(req.query as Record<string, unknown>);
+  if (pageParams.error) {
+    res.status(400).json({ error: pageParams.error });
+    return;
+  }
+  const { limit, offset, entidad, cursorTs, cursorId } = pageParams;
+  const effectiveOffset = cursorTs ? 0 : offset;
+  const shouldFetch = (key: ConsolidatedReportEntity) => !entidad || entidad === key;
+  const emptyRes = { rows: [] as Record<string, unknown>[] };
 
   const [ventasRes, devRes, comprasRes, cajaRes, cajaMovRes, invRes, movProvRes, movCliRes] = await Promise.all([
-    pool.query(
-      `SELECT v.*,
-              COALESCE((SELECT json_agg(vi) FROM venta_items vi WHERE vi.venta_id = v.id), '[]'::json) AS items,
-              COALESCE((SELECT json_agg(vp) FROM venta_pagos vp WHERE vp.venta_id = v.id), '[]'::json) AS pagos
-       FROM ventas v
-       WHERE ($1::timestamptz IS NULL OR v.creado_en_cliente >= $1::timestamptz)
-         AND ($2::timestamptz IS NULL OR v.creado_en_cliente <= $2::timestamptz)
-       ORDER BY v.creado_en_cliente DESC`,
-      [desde, hasta]
-    ),
-    pool.query(
-      `SELECT d.*,
-              COALESCE((SELECT json_agg(di) FROM devolucion_items di WHERE di.devolucion_id = d.id), '[]'::json) AS items
-       FROM devoluciones_venta d
-       WHERE ($1::timestamptz IS NULL OR d.creado_en_cliente >= $1::timestamptz)
-         AND ($2::timestamptz IS NULL OR d.creado_en_cliente <= $2::timestamptz)
-       ORDER BY d.creado_en_cliente DESC`,
-      [desde, hasta]
-    ),
-    pool.query(
-      `SELECT c.*,
-              COALESCE((SELECT json_agg(ci) FROM compra_items ci WHERE ci.compra_id = c.id), '[]'::json) AS items
-       FROM compras c
-       WHERE ($1::timestamptz IS NULL OR c.creado_en_cliente >= $1::timestamptz)
-         AND ($2::timestamptz IS NULL OR c.creado_en_cliente <= $2::timestamptz)
-       ORDER BY c.creado_en_cliente DESC`,
-      [desde, hasta]
-    ),
-    pool.query(
-      `SELECT * FROM sesiones_caja
-       WHERE ($1::timestamptz IS NULL OR abierta_en >= $1::timestamptz)
-         AND ($2::timestamptz IS NULL OR abierta_en <= $2::timestamptz)
-       ORDER BY abierta_en DESC`,
-      [desde, hasta]
-    ),
-    pool.query(
-      `SELECT * FROM auditoria
-       WHERE entidad = 'cash_movement'
-         AND ($1::timestamptz IS NULL OR creado_en >= $1::timestamptz)
-         AND ($2::timestamptz IS NULL OR creado_en <= $2::timestamptz)
-       ORDER BY creado_en DESC`,
-      [desde, hasta]
-    ),
-    pool.query(
-      `SELECT m.*, p.nombre AS producto_nombre
-       FROM movimientos_inventario m
-       LEFT JOIN productos p ON p.id = m.producto_id
-       WHERE ($1::timestamptz IS NULL OR m.creado_en >= $1::timestamptz)
-         AND ($2::timestamptz IS NULL OR m.creado_en <= $2::timestamptz)
-       ORDER BY m.creado_en DESC`,
-      [desde, hasta]
-    ),
-    pool.query(
-      `SELECT * FROM movimientos_proveedor
-       WHERE ($1::timestamptz IS NULL OR creado_en_cliente >= $1::timestamptz)
-         AND ($2::timestamptz IS NULL OR creado_en_cliente <= $2::timestamptz)
-       ORDER BY creado_en_cliente DESC`,
-      [desde, hasta]
-    ),
-    pool.query(
-      `SELECT * FROM movimientos_cuenta_corriente
-       WHERE ($1::timestamptz IS NULL OR creado_en_cliente >= $1::timestamptz)
-         AND ($2::timestamptz IS NULL OR creado_en_cliente <= $2::timestamptz)
-       ORDER BY creado_en_cliente DESC`,
-      [desde, hasta]
-    ),
+    shouldFetch('ventas')
+      ? pool.query(
+          `SELECT v.*,
+                  to_char(v.creado_en_cliente AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS _cursor_ts,
+                  COALESCE((SELECT json_agg(vi) FROM venta_items vi WHERE vi.venta_id = v.id), '[]'::json) AS items,
+                  COALESCE((SELECT json_agg(vp) FROM venta_pagos vp WHERE vp.venta_id = v.id), '[]'::json) AS pagos
+           FROM ventas v
+           WHERE ($1::timestamptz IS NULL OR v.creado_en_cliente >= $1::timestamptz)
+             AND ($2::timestamptz IS NULL OR v.creado_en_cliente <= $2::timestamptz)
+             AND ($5::timestamptz IS NULL OR v.creado_en_cliente < $5::timestamptz OR (v.creado_en_cliente = $5::timestamptz AND v.id > $6::uuid))
+           ORDER BY v.creado_en_cliente DESC, v.id ASC
+           LIMIT $3 OFFSET $4`,
+          [desde, hasta, limit + 1, effectiveOffset, cursorTs, cursorId]
+        )
+      : Promise.resolve(emptyRes),
+    shouldFetch('devoluciones')
+      ? pool.query(
+          `SELECT d.*,
+                  to_char(d.creado_en_cliente AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS _cursor_ts,
+                  COALESCE((SELECT json_agg(di) FROM devolucion_items di WHERE di.devolucion_id = d.id), '[]'::json) AS items
+           FROM devoluciones_venta d
+           WHERE ($1::timestamptz IS NULL OR d.creado_en_cliente >= $1::timestamptz)
+             AND ($2::timestamptz IS NULL OR d.creado_en_cliente <= $2::timestamptz)
+             AND ($5::timestamptz IS NULL OR d.creado_en_cliente < $5::timestamptz OR (d.creado_en_cliente = $5::timestamptz AND d.id > $6::uuid))
+           ORDER BY d.creado_en_cliente DESC, d.id ASC
+           LIMIT $3 OFFSET $4`,
+          [desde, hasta, limit + 1, effectiveOffset, cursorTs, cursorId]
+        )
+      : Promise.resolve(emptyRes),
+    shouldFetch('compras') && canSeeCost
+      ? pool.query(
+          `SELECT c.*,
+                  to_char(c.creado_en_cliente AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS _cursor_ts,
+                  COALESCE((SELECT json_agg(ci) FROM compra_items ci WHERE ci.compra_id = c.id), '[]'::json) AS items
+           FROM compras c
+           WHERE ($1::timestamptz IS NULL OR c.creado_en_cliente >= $1::timestamptz)
+             AND ($2::timestamptz IS NULL OR c.creado_en_cliente <= $2::timestamptz)
+             AND ($5::timestamptz IS NULL OR c.creado_en_cliente < $5::timestamptz OR (c.creado_en_cliente = $5::timestamptz AND c.id > $6::uuid))
+           ORDER BY c.creado_en_cliente DESC, c.id ASC
+           LIMIT $3 OFFSET $4`,
+          [desde, hasta, limit + 1, effectiveOffset, cursorTs, cursorId]
+        )
+      : Promise.resolve(emptyRes),
+    shouldFetch('sesiones_caja')
+      ? pool.query(
+          `SELECT *,
+                  to_char(abierta_en AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS _cursor_ts
+           FROM sesiones_caja
+           WHERE ($1::timestamptz IS NULL OR abierta_en >= $1::timestamptz)
+             AND ($2::timestamptz IS NULL OR abierta_en <= $2::timestamptz)
+             AND ($5::timestamptz IS NULL OR abierta_en < $5::timestamptz OR (abierta_en = $5::timestamptz AND id > $6::uuid))
+           ORDER BY abierta_en DESC, id ASC
+           LIMIT $3 OFFSET $4`,
+          [desde, hasta, limit + 1, effectiveOffset, cursorTs, cursorId]
+        )
+      : Promise.resolve(emptyRes),
+    shouldFetch('movimientos_caja')
+      ? pool.query(
+          `SELECT *,
+                  to_char(creado_en AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS _cursor_ts
+           FROM auditoria
+           WHERE entidad = 'cash_movement'
+             AND ($1::timestamptz IS NULL OR creado_en >= $1::timestamptz)
+             AND ($2::timestamptz IS NULL OR creado_en <= $2::timestamptz)
+             AND ($5::timestamptz IS NULL OR creado_en < $5::timestamptz OR (creado_en = $5::timestamptz AND id > $6::uuid))
+           ORDER BY creado_en DESC, id ASC
+           LIMIT $3 OFFSET $4`,
+          [desde, hasta, limit + 1, effectiveOffset, cursorTs, cursorId]
+        )
+      : Promise.resolve(emptyRes),
+    shouldFetch('movimientos_inventario')
+      ? pool.query(
+          `SELECT m.*,
+                  to_char(m.creado_en AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS _cursor_ts,
+                  p.nombre AS producto_nombre
+           FROM movimientos_inventario m
+           LEFT JOIN productos p ON p.id = m.producto_id
+           WHERE ($1::timestamptz IS NULL OR m.creado_en >= $1::timestamptz)
+             AND ($2::timestamptz IS NULL OR m.creado_en <= $2::timestamptz)
+             AND ($5::timestamptz IS NULL OR m.creado_en < $5::timestamptz OR (m.creado_en = $5::timestamptz AND m.id > $6::uuid))
+           ORDER BY m.creado_en DESC, m.id ASC
+           LIMIT $3 OFFSET $4`,
+          [desde, hasta, limit + 1, effectiveOffset, cursorTs, cursorId]
+        )
+      : Promise.resolve(emptyRes),
+    shouldFetch('movimientos_proveedor') && canSeeCost
+      ? pool.query(
+          `SELECT *,
+                  to_char(creado_en_cliente AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS _cursor_ts
+           FROM movimientos_proveedor
+           WHERE ($1::timestamptz IS NULL OR creado_en_cliente >= $1::timestamptz)
+             AND ($2::timestamptz IS NULL OR creado_en_cliente <= $2::timestamptz)
+             AND ($5::timestamptz IS NULL OR creado_en_cliente < $5::timestamptz OR (creado_en_cliente = $5::timestamptz AND id > $6::uuid))
+           ORDER BY creado_en_cliente DESC, id ASC
+           LIMIT $3 OFFSET $4`,
+          [desde, hasta, limit + 1, effectiveOffset, cursorTs, cursorId]
+        )
+      : Promise.resolve(emptyRes),
+    shouldFetch('movimientos_cuenta_corriente')
+      ? pool.query(
+          `SELECT *,
+                  to_char(creado_en_cliente AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS _cursor_ts
+           FROM movimientos_cuenta_corriente
+           WHERE ($1::timestamptz IS NULL OR creado_en_cliente >= $1::timestamptz)
+             AND ($2::timestamptz IS NULL OR creado_en_cliente <= $2::timestamptz)
+             AND ($5::timestamptz IS NULL OR creado_en_cliente < $5::timestamptz OR (creado_en_cliente = $5::timestamptz AND id > $6::uuid))
+           ORDER BY creado_en_cliente DESC, id ASC
+           LIMIT $3 OFFSET $4`,
+          [desde, hasta, limit + 1, effectiveOffset, cursorTs, cursorId]
+        )
+      : Promise.resolve(emptyRes),
   ]);
 
+  const slicePage = (rows: Record<string, unknown>[], tsField: string) => {
+    const hasMore = rows.length > limit;
+    const rawPage = hasMore ? rows.slice(0, limit) : rows;
+    const lastRow = rawPage.length > 0 ? rawPage[rawPage.length - 1] : null;
+    const rawTs = lastRow
+      ? (typeof lastRow._cursor_ts === 'string' && lastRow._cursor_ts
+          ? lastRow._cursor_ts
+          : lastRow[tsField] instanceof Date
+            ? (lastRow[tsField] as Date).toISOString()
+            : lastRow[tsField] ? String(lastRow[tsField]) : '')
+      : '';
+    const nextCursor = hasMore && lastRow && rawTs && lastRow.id
+      ? { cursor_ts: rawTs, cursor_id: String(lastRow.id) }
+      : null;
+    const page = rawPage.map(({ _cursor_ts: _ignored, ...rest }) => rest);
+    return { hasMore, page, nextCursor };
+  };
+
+  const vPage = slicePage(ventasRes.rows, 'creado_en_cliente');
+  const dPage = slicePage(devRes.rows, 'creado_en_cliente');
+  const cPage = slicePage(comprasRes.rows, 'creado_en_cliente');
+  const sPage = slicePage(cajaRes.rows, 'abierta_en');
+  const cmPage = slicePage(cajaMovRes.rows, 'creado_en');
+  const iPage = slicePage(invRes.rows, 'creado_en');
+  const mpPage = slicePage(movProvRes.rows, 'creado_en_cliente');
+  const mcPage = slicePage(movCliRes.rows, 'creado_en_cliente');
+
   const ventas = canSeeCost
-    ? ventasRes.rows
-    : ventasRes.rows.map((v) => ({
+    ? vPage.page
+    : vPage.page.map((v) => ({
         ...v,
         costo_total: null,
         items: Array.isArray(v.items)
@@ -2892,21 +3421,65 @@ router.get('/reportes/consolidado', requireAuth, requireRoles('admin', 'encargad
           : [],
       }));
 
+  const hasMoreMap: Record<ConsolidatedReportEntity, boolean> = {
+    ventas: vPage.hasMore,
+    devoluciones: dPage.hasMore,
+    compras: cPage.hasMore,
+    sesiones_caja: sPage.hasMore,
+    movimientos_caja: cmPage.hasMore,
+    movimientos_inventario: iPage.hasMore,
+    movimientos_proveedor: mpPage.hasMore,
+    movimientos_cuenta_corriente: mcPage.hasMore,
+  };
+
+  const nextCursorMap: Record<ConsolidatedReportEntity, { cursor_ts: string; cursor_id: string } | null> = {
+    ventas: vPage.nextCursor,
+    devoluciones: dPage.nextCursor,
+    compras: cPage.nextCursor,
+    sesiones_caja: sPage.nextCursor,
+    movimientos_caja: cmPage.nextCursor,
+    movimientos_inventario: iPage.nextCursor,
+    movimientos_proveedor: mpPage.nextCursor,
+    movimientos_cuenta_corriente: mcPage.nextCursor,
+  };
+
   res.json({
     ventas,
-    devoluciones: devRes.rows,
-    compras: canSeeCost ? comprasRes.rows : [],
-    sesiones_caja: cajaRes.rows,
-    movimientos_caja: cajaMovRes.rows,
-    movimientos_inventario: invRes.rows,
-    movimientos_proveedor: canSeeCost ? movProvRes.rows : [],
-    movimientos_cuenta_corriente: movCliRes.rows,
+    devoluciones: dPage.page,
+    compras: canSeeCost ? cPage.page : [],
+    sesiones_caja: sPage.page,
+    movimientos_caja: cmPage.page,
+    movimientos_inventario: iPage.page,
+    movimientos_proveedor: canSeeCost ? mpPage.page : [],
+    movimientos_cuenta_corriente: mcPage.page,
+    pagination: {
+      limit,
+      offset: effectiveOffset,
+      entidad,
+      has_more: hasMoreMap,
+      any_has_more: Object.values(hasMoreMap).some(Boolean),
+      next_cursor: nextCursorMap,
+    },
   });
 }));
 
 router.get('/auditoria', requireAuth, requireRoles('admin', 'encargado', 'auditor'), asyncHandler(async (req, res) => {
-  const desde = typeof req.query.desde === 'string' && req.query.desde.trim() ? `${req.query.desde.trim()}T00:00:00` : null;
-  const hasta = typeof req.query.hasta === 'string' && req.query.hasta.trim() ? `${req.query.hasta.trim()}T23:59:59.999` : null;
+  const desdeParsed = parseArgentinaDateBoundary(req.query.desde, false);
+  if (desdeParsed.error) {
+    res.status(400).json({ error: `Parámetro desde inválido: ${desdeParsed.error}` });
+    return;
+  }
+  const hastaParsed = parseArgentinaDateBoundary(req.query.hasta, true);
+  if (hastaParsed.error) {
+    res.status(400).json({ error: `Parámetro hasta inválido: ${hastaParsed.error}` });
+    return;
+  }
+  const desde = desdeParsed.value;
+  const hasta = hastaParsed.value;
+  if (desde && hasta && new Date(desde).getTime() > new Date(hasta).getTime()) {
+    res.status(400).json({ error: 'El rango de fechas es inválido: desde no puede ser posterior a hasta.' });
+    return;
+  }
   const usuario = typeof req.query.usuario === 'string' && req.query.usuario.trim() ? req.query.usuario.trim() : null;
   const deviceId = typeof req.query.device_id === 'string' && req.query.device_id.trim() ? req.query.device_id.trim() : null;
   const entidad = typeof req.query.entidad === 'string' && req.query.entidad.trim() ? req.query.entidad.trim() : null;

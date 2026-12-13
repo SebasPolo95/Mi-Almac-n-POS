@@ -71,6 +71,7 @@ export const ReportsPage: React.FC = () => {
   // Datos consolidados opcionales desde PostgreSQL multi-terminal
   const [remoteData, setRemoteData] = useState<(ConsolidatedReportsData & { auditoria: AuditLog[] }) | null>(null);
   const [loadingRemote, setLoadingRemote] = useState(false);
+  const [remoteError, setRemoteError] = useState<string | null>(null);
 
   // Filtros de Auditoría
   const [auditUser, setAuditUser] = useState('');
@@ -97,6 +98,7 @@ export const ReportsPage: React.FC = () => {
       return;
     }
     setLoadingRemote(true);
+    setRemoteError(null);
     try {
       const [cons, aud] = await Promise.all([
         backendFetchConsolidatedReports(fromDate, toDate),
@@ -106,8 +108,12 @@ export const ReportsPage: React.FC = () => {
         ...cons,
         auditoria: aud,
       });
-    } catch {
-      // Silencioso si está offline o el servidor no responde: mantiene IndexedDB local
+    } catch (err) {
+      setRemoteError(
+        err instanceof Error
+          ? `No se pudo completar el reporte remoto (${err.message}). Se muestran datos locales.`
+          : 'No se pudo completar el reporte remoto. Se muestran datos locales.'
+      );
     } finally {
       setLoadingRemote(false);
     }

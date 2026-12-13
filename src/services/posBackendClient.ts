@@ -270,17 +270,113 @@ export function mapBackendProductToLocal(row: BackendProductRow): Product {
   };
 }
 
+const SYNC_PAGE_LIMIT = 1000;
+const MAX_SYNC_PAGES = 200;
+
+export class SyncPaginationIncompleteError extends Error {
+  endpoint: string;
+  fetchedCount: number;
+  constructor(message: string, details: { endpoint: string; fetchedCount: number }) {
+    super(message);
+    this.name = 'SyncPaginationIncompleteError';
+    this.endpoint = details.endpoint;
+    this.fetchedCount = details.fetchedCount;
+  }
+}
+
+export interface SyncPageResponseBase {
+  server_time: string;
+  has_more?: boolean;
+  next_offset?: number | null;
+  next_cursor?: { after_ts: string; after_id: string } | null;
+}
+
+export async function fetchAllSyncPages<
+  TRow extends { id?: string },
+  TRes extends SyncPageResponseBase,
+>(
+  endpoint: string,
+  updatedSince: string | undefined,
+  extractRows: (res: TRes) => TRow[],
+  options?: {
+    limit?: number;
+    maxPages?: number;
+    fetcher?: (path: string) => Promise<TRes>;
+  }
+): Promise<{ server_time: string; rows: TRow[] }> {
+  const limit = options?.limit ?? SYNC_PAGE_LIMIT;
+  const maxPages = options?.maxPages ?? MAX_SYNC_PAGES;
+  const doFetch = options?.fetcher ?? ((path: string) => apiFetch<TRes>(path));
+
+  const dedupById = new Map<string, TRow>();
+  const unkeyedRows: TRow[] = [];
+  let offset = 0;
+  let cursor: { after_ts: string; after_id: string } | null = null;
+  let firstServerTime = '';
+  let stillHasMore = false;
+
+  for (let page = 0; page < maxPages; page++) {
+    const params = new URLSearchParams();
+    if (updatedSince) params.set('updated_since', updatedSince);
+    params.set('limit', String(limit));
+    if (cursor) {
+      params.set('after_ts', cursor.after_ts);
+      params.set('after_id', cursor.after_id);
+    } else {
+      params.set('offset', String(offset));
+    }
+
+    const data = await doFetch(`${endpoint}?${params.toString()}`);
+    if (!firstServerTime && data.server_time) {
+      firstServerTime = data.server_time;
+    }
+
+    const rows = extractRows(data) || [];
+    for (const r of rows) {
+      if (r && typeof r.id === 'string' && r.id) {
+        dedupById.set(r.id, r);
+      } else {
+        unkeyedRows.push(r);
+      }
+    }
+
+    stillHasMore = Boolean(data.has_more);
+    if (!stillHasMore) break;
+
+    if (data.next_cursor && data.next_cursor.after_ts && data.next_cursor.after_id) {
+      cursor = data.next_cursor;
+    } else {
+      cursor = null;
+      offset = typeof data.next_offset === 'number' && data.next_offset > offset
+        ? data.next_offset
+        : offset + limit;
+    }
+  }
+
+  if (stillHasMore) {
+    throw new SyncPaginationIncompleteError(
+      `Sincronización incremental incompleta en ${endpoint}: se alcanzó el límite de ${maxPages} páginas con registros pendientes.`,
+      { endpoint, fetchedCount: dedupById.size + unkeyedRows.length }
+    );
+  }
+
+  return {
+    server_time: firstServerTime,
+    rows: [...dedupById.values(), ...unkeyedRows],
+  };
+}
+
 export async function backendPullProducts(updatedSince?: string): Promise<{
   server_time: string;
   products: Product[];
 }> {
-  const qs = updatedSince ? `?updated_since=${encodeURIComponent(updatedSince)}` : '';
-  const data = await apiFetch<{ server_time: string; products: BackendProductRow[] }>(
-    `/api/productos/sync${qs}`
-  );
+  const { server_time, rows } = await fetchAllSyncPages<
+    BackendProductRow,
+    { server_time: string; products: BackendProductRow[]; has_more?: boolean; next_offset?: number | null }
+  >('/api/productos/sync', updatedSince, (d) => d.products);
   return {
-    server_time: data.server_time,
-    products: data.products.map(mapBackendProductToLocal),
+    server_time,
+    products: rows.map(mapBackendProductToLocal),
   };
 }
 
@@ -292,6 +388,7 @@ export interface BackendCustomerRow {
   email: string | null;
   direccion: string | null;
   limite_credito: number | string | null;
+  dias_vencimiento?: number | null;
   saldo_actual: number | string | null;
   notas: string | null;
   activo: boolean;
@@ -309,6 +406,10 @@ export function mapBackendCustomerToLocal(row: BackendCustomerRow): Customer {
     email: row.email || '',
     address: row.direccion || '',
     credit_limit: Number(row.limite_credito) || 0,
+    credit_due_days:
+      row.dias_vencimiento !== undefined && row.dias_vencimiento !== null
+        ? Math.max(0, Number(row.dias_vencimiento) || 0)
+        : 30,
     balance: Number(row.saldo_actual) || 0,
     notes: row.notas || '',
     active: Boolean(row.activo),
@@ -322,13 +423,13 @@ export async function backendPullCustomers(updatedSince?: string): Promise<{
   server_time: string;
   customers: Customer[];
 }> {
-  const qs = updatedSince ? `?updated_since=${encodeURIComponent(updatedSince)}` : '';
-  const data = await apiFetch<{ server_time: string; customers: BackendCustomerRow[] }>(
-    `/api/clientes/sync${qs}`
-  );
+  const { server_time, rows } = await fetchAllSyncPages<
+    BackendCustomerRow,
+    { server_time: string; customers: BackendCustomerRow[]; has_more?: boolean; next_offset?: number | null }
+  >('/api/clientes/sync', updatedSince, (d) => d.customers);
   return {
-    server_time: data.server_time,
-    customers: (data.customers || []).map(mapBackendCustomerToLocal),
+    server_time,
+    customers: rows.map(mapBackendCustomerToLocal),
   };
 }
 
@@ -368,13 +469,13 @@ export async function backendPullSuppliers(updatedSince?: string): Promise<{
   server_time: string;
   suppliers: Supplier[];
 }> {
-  const qs = updatedSince ? `?updated_since=${encodeURIComponent(updatedSince)}` : '';
-  const data = await apiFetch<{ server_time: string; suppliers: BackendSupplierRow[] }>(
-    `/api/proveedores/sync${qs}`
-  );
+  const { server_time, rows } = await fetchAllSyncPages<
+    BackendSupplierRow,
+    { server_time: string; suppliers: BackendSupplierRow[]; has_more?: boolean; next_offset?: number | null }
+  >('/api/proveedores/sync', updatedSince, (d) => d.suppliers);
   return {
-    server_time: data.server_time,
-    suppliers: (data.suppliers || []).map(mapBackendSupplierToLocal),
+    server_time,
+    suppliers: rows.map(mapBackendSupplierToLocal),
   };
 }
 
@@ -382,13 +483,13 @@ export async function backendPullSales(updatedSince?: string): Promise<{
   server_time: string;
   sales: Sale[];
 }> {
-  const qs = updatedSince ? `?updated_since=${encodeURIComponent(updatedSince)}` : '';
-  const data = await apiFetch<{ server_time: string; sales: Record<string, unknown>[] }>(
-    `/api/ventas/sync${qs}`
-  );
+  const { server_time, rows } = await fetchAllSyncPages<
+    Record<string, unknown>,
+    { server_time: string; sales: Record<string, unknown>[]; has_more?: boolean; next_offset?: number | null }
+  >('/api/ventas/sync', updatedSince, (d) => d.sales);
   return {
-    server_time: data.server_time,
-    sales: (data.sales || []).map(mapRemoteSale),
+    server_time,
+    sales: rows.map(mapRemoteSale),
   };
 }
 
@@ -396,13 +497,13 @@ export async function backendPullCashSessions(updatedSince?: string): Promise<{
   server_time: string;
   cash_sessions: CashSession[];
 }> {
-  const qs = updatedSince ? `?updated_since=${encodeURIComponent(updatedSince)}` : '';
-  const data = await apiFetch<{ server_time: string; cash_sessions: Record<string, unknown>[] }>(
-    `/api/caja/sesiones/sync${qs}`
-  );
+  const { server_time, rows } = await fetchAllSyncPages<
+    Record<string, unknown>,
+    { server_time: string; cash_sessions: Record<string, unknown>[]; has_more?: boolean; next_offset?: number | null }
+  >('/api/caja/sesiones/sync', updatedSince, (d) => d.cash_sessions);
   return {
-    server_time: data.server_time,
-    cash_sessions: (data.cash_sessions || []).map(mapRemoteCashSession),
+    server_time,
+    cash_sessions: rows.map(mapRemoteCashSession),
   };
 }
 
@@ -410,13 +511,13 @@ export async function backendPullCashMovements(updatedSince?: string): Promise<{
   server_time: string;
   cash_movements: CashMovement[];
 }> {
-  const qs = updatedSince ? `?updated_since=${encodeURIComponent(updatedSince)}` : '';
-  const data = await apiFetch<{ server_time: string; cash_movements: Record<string, unknown>[] }>(
-    `/api/caja/movimientos/sync${qs}`
-  );
+  const { server_time, rows } = await fetchAllSyncPages<
+    Record<string, unknown>,
+    { server_time: string; cash_movements: Record<string, unknown>[]; has_more?: boolean; next_offset?: number | null }
+  >('/api/caja/movimientos/sync', updatedSince, (d) => d.cash_movements);
   return {
-    server_time: data.server_time,
-    cash_movements: (data.cash_movements || []).map(mapRemoteCashMovementFromAudit),
+    server_time,
+    cash_movements: rows.map(mapRemoteCashMovementFromAudit),
   };
 }
 
@@ -884,6 +985,10 @@ export async function backendUpsertCustomer(c: Customer) {
       email: c.email,
       direccion: c.address,
       limite_credito: c.credit_limit,
+      dias_vencimiento:
+        c.credit_due_days !== undefined && c.credit_due_days !== null
+          ? Math.max(0, Math.round(Number(c.credit_due_days) || 0))
+          : 30,
       notas: c.notes,
       activo: c.active,
       expected_version: c.version ?? 1,
@@ -909,15 +1014,140 @@ export async function backendSyncCustomerPayment(m: CustomerAccountMovement) {
   });
 }
 
+const REPORT_ENTITY_KEYS = [
+  'ventas',
+  'devoluciones',
+  'compras',
+  'sesiones_caja',
+  'movimientos_caja',
+  'movimientos_inventario',
+  'movimientos_proveedor',
+  'movimientos_cuenta_corriente',
+] as const;
+
+const REPORT_PAGE_LIMIT = 5000;
+const MAX_REPORT_PAGES = 100;
+
+export async function fetchAllConsolidatedReportPages(
+  fromDate?: string,
+  toDate?: string,
+  options?: {
+    limit?: number;
+    maxPages?: number;
+    fetcher?: (path: string) => Promise<Record<string, unknown>>;
+  }
+): Promise<Record<string, unknown>> {
+  const limit = options?.limit ?? REPORT_PAGE_LIMIT;
+  const maxPages = options?.maxPages ?? MAX_REPORT_PAGES;
+  const doFetch = options?.fetcher ?? ((path: string) => apiFetch<Record<string, unknown>>(path));
+
+  const buildQuery = (params: {
+    offset?: number;
+    entidad?: string;
+    cursorTs?: string;
+    cursorId?: string;
+  }) => {
+    const qs = new URLSearchParams();
+    if (fromDate) qs.set('desde', fromDate);
+    if (toDate) qs.set('hasta', toDate);
+    qs.set('limit', String(limit));
+    if (params.entidad) qs.set('entidad', params.entidad);
+    if (params.cursorTs && params.cursorId) {
+      qs.set('cursor_ts', params.cursorTs);
+      qs.set('cursor_id', params.cursorId);
+    } else {
+      qs.set('offset', String(params.offset ?? 0));
+    }
+    return `/api/reportes/consolidado?${qs.toString()}`;
+  };
+
+  const firstRaw = await doFetch(buildQuery({ offset: 0 }));
+  const combined: Record<string, unknown[]> = {};
+  const seenKeys: Record<string, Set<string>> = {};
+
+  const appendUnique = (key: string, items: unknown) => {
+    if (!combined[key]) combined[key] = [];
+    if (!seenKeys[key]) seenKeys[key] = new Set<string>();
+    if (!Array.isArray(items)) return;
+    for (const row of items) {
+      const rec = row as Record<string, unknown> | null;
+      const uid = rec && typeof rec.id === 'string' && rec.id
+        ? rec.id
+        : rec && typeof rec.client_tx_id === 'string' && rec.client_tx_id
+          ? rec.client_tx_id
+          : null;
+      if (uid) {
+        if (seenKeys[key].has(uid)) continue;
+        seenKeys[key].add(uid);
+      }
+      combined[key].push(row);
+    }
+  };
+
+  for (const key of REPORT_ENTITY_KEYS) {
+    appendUnique(key, firstRaw[key]);
+  }
+
+  type ReportCursor = { cursor_ts: string; cursor_id: string } | null;
+  const pagination = firstRaw.pagination as {
+    limit?: number;
+    has_more?: Record<string, boolean>;
+    any_has_more?: boolean;
+    next_cursor?: Record<string, ReportCursor>;
+  } | undefined;
+
+  if (pagination?.any_has_more && pagination.has_more) {
+    const effectiveLimit = typeof pagination.limit === 'number' && pagination.limit > 0 ? pagination.limit : limit;
+    for (const key of REPORT_ENTITY_KEYS) {
+      let hasMore = Boolean(pagination.has_more[key]);
+      let cursor: ReportCursor = pagination.next_cursor?.[key] ?? null;
+      let offset = effectiveLimit;
+      let page = 1;
+      let prevCursorKey = '';
+      while (hasMore) {
+        if (page >= maxPages) {
+          throw new SyncPaginationIncompleteError(
+            `Informe consolidado incompleto en ${key}: se alcanzó el límite de ${maxPages} páginas con registros pendientes.`,
+            { endpoint: `/api/reportes/consolidado?entidad=${key}`, fetchedCount: combined[key].length }
+          );
+        }
+        const useCursor = Boolean(cursor && cursor.cursor_ts && cursor.cursor_id);
+        if (useCursor && cursor) {
+          const cursorKey = `${cursor.cursor_ts}|${cursor.cursor_id}`;
+          if (cursorKey === prevCursorKey) {
+            throw new SyncPaginationIncompleteError(
+              `Informe consolidado detenido en ${key}: el cursor no avanzó entre páginas.`,
+              { endpoint: `/api/reportes/consolidado?entidad=${key}`, fetchedCount: combined[key].length }
+            );
+          }
+          prevCursorKey = cursorKey;
+        }
+        const nextRaw = await doFetch(
+          useCursor && cursor
+            ? buildQuery({ entidad: key, cursorTs: cursor.cursor_ts, cursorId: cursor.cursor_id })
+            : buildQuery({ offset, entidad: key })
+        );
+        appendUnique(key, nextRaw[key]);
+        const nextPag = nextRaw.pagination as {
+          has_more?: Record<string, boolean>;
+          next_cursor?: Record<string, ReportCursor>;
+        } | undefined;
+        hasMore = Boolean(nextPag?.has_more?.[key]);
+        cursor = nextPag?.next_cursor?.[key] ?? null;
+        if (!useCursor) offset += effectiveLimit;
+        page++;
+      }
+    }
+  }
+
+  return combined;
+}
+
 export async function backendFetchConsolidatedReports(
   fromDate?: string,
   toDate?: string
 ): Promise<ConsolidatedReportsData> {
-  const qs = new URLSearchParams();
-  if (fromDate) qs.set('desde', fromDate);
-  if (toDate) qs.set('hasta', toDate);
-  const query = qs.toString() ? `?${qs.toString()}` : '';
-  const raw = await apiFetch<Record<string, unknown>>(`/api/reportes/consolidado${query}`);
+  const raw = await fetchAllConsolidatedReportPages(fromDate, toDate);
   return mapConsolidatedReportsPayload(raw);
 }
 

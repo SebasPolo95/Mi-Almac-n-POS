@@ -480,10 +480,11 @@ async function executeSyncQueue(options?: { forceFullPull?: boolean }): Promise<
 
   const queue = await idbGetAll<SyncQueueItem>('sync_queue');
   const entityOrder = (t: SyncQueueItem['entity_type']): number => {
-    if (t === 'sale') return 1;
-    if (t === 'sale_return') return 2;
-    if (t === 'sale_void') return 3;
-    return 0;
+    if (t === 'product_upsert' || t === 'supplier_upsert' || t === 'customer_upsert') return 0;
+    if (t === 'cash_session') return 1;
+    if (t === 'sale_return') return 3;
+    if (t === 'sale_void') return 4;
+    return 2;
   };
 
   const nowMs = Date.now();
@@ -498,13 +499,94 @@ async function executeSyncQueue(options?: { forceFullPull?: boolean }): Promise<
   let succeeded = 0;
   let conflicts = 0;
   let failed = 0;
+
+  // H-01 y H-06: registrar TODAS las ventas y maestros padre aún no confirmados en sync_queue
+  // (incluyendo ítems en backoff, fallidos o en conflicto) para evitar 404/FK falsos por orden.
   const blockedSaleClientTxIds = new Set<string>();
+  const blockedSaleIds = new Set<string>();
+  const blockedCustomerIds = new Set<string>();
+  const blockedSupplierIds = new Set<string>();
+  const blockedProductIds = new Set<string>();
+
+  const unblockConfirmedParent = (q: SyncQueueItem) => {
+    if (q.entity_type === 'sale') {
+      const s = q.payload as Partial<Sale> | undefined;
+      if (s?.client_tx_id) blockedSaleClientTxIds.delete(s.client_tx_id);
+      if (q.client_tx_id) blockedSaleClientTxIds.delete(q.client_tx_id);
+      if (s?.id) blockedSaleIds.delete(s.id);
+    } else if (q.entity_type === 'customer_upsert') {
+      const c = q.payload as Partial<Customer> | undefined;
+      if (c?.id) blockedCustomerIds.delete(c.id);
+    } else if (q.entity_type === 'supplier_upsert') {
+      const sup = q.payload as Partial<Supplier> | undefined;
+      if (sup?.id) blockedSupplierIds.delete(sup.id);
+    } else if (q.entity_type === 'product_upsert') {
+      const prod = q.payload as Partial<Product> | undefined;
+      if (prod?.id) blockedProductIds.delete(prod.id);
+    }
+  };
+
+  for (const q of queue) {
+    if (q.status === 'synced') continue;
+    if (q.entity_type === 'sale') {
+      const s = q.payload as Partial<Sale> | undefined;
+      if (s?.client_tx_id || q.client_tx_id) blockedSaleClientTxIds.add(s?.client_tx_id || q.client_tx_id);
+      if (s?.id) blockedSaleIds.add(s.id);
+    } else if (q.entity_type === 'customer_upsert') {
+      const c = q.payload as Partial<Customer> | undefined;
+      if (c?.id) blockedCustomerIds.add(c.id);
+    } else if (q.entity_type === 'supplier_upsert') {
+      const sup = q.payload as Partial<Supplier> | undefined;
+      if (sup?.id) blockedSupplierIds.add(sup.id);
+    } else if (q.entity_type === 'product_upsert') {
+      const prod = q.payload as Partial<Product> | undefined;
+      if (prod?.id) blockedProductIds.add(prod.id);
+    }
+  }
 
   for (const item of pending) {
     if (item.entity_type === 'sale_void') {
-      const targetSaleTxId = (item.payload as Sale | undefined)?.client_tx_id;
-      if (targetSaleTxId && blockedSaleClientTxIds.has(targetSaleTxId)) {
-        // Si la creación de la venta falló en este ciclo, mantener la anulación pendiente sin incrementar reintentos
+      const sVoid = item.payload as Partial<Sale> | undefined;
+      if (
+        (sVoid?.client_tx_id && blockedSaleClientTxIds.has(sVoid.client_tx_id)) ||
+        (sVoid?.id && blockedSaleIds.has(sVoid.id))
+      ) {
+        continue;
+      }
+    } else if (item.entity_type === 'sale_return') {
+      const sRet = item.payload as Partial<SaleReturn> | undefined;
+      if (sRet?.sale_id && blockedSaleIds.has(sRet.sale_id)) {
+        continue;
+      }
+    } else if (item.entity_type === 'sale') {
+      const s = item.payload as Partial<Sale> | undefined;
+      if (s?.customer_id && blockedCustomerIds.has(s.customer_id)) {
+        continue;
+      }
+      if (Array.isArray(s?.items) && s.items.some((it) => it.product_id && blockedProductIds.has(it.product_id))) {
+        continue;
+      }
+    } else if (item.entity_type === 'customer_payment') {
+      const cm = item.payload as Partial<CustomerAccountMovement> | undefined;
+      if (cm?.customer_id && blockedCustomerIds.has(cm.customer_id)) {
+        continue;
+      }
+    } else if (item.entity_type === 'purchase') {
+      const pur = item.payload as Partial<Purchase> | undefined;
+      if (pur?.supplier_id && blockedSupplierIds.has(pur.supplier_id)) {
+        continue;
+      }
+      if (Array.isArray(pur?.items) && pur.items.some((it) => it.product_id && blockedProductIds.has(it.product_id))) {
+        continue;
+      }
+    } else if (item.entity_type === 'supplier_payment') {
+      const sm = item.payload as Partial<SupplierAccountMovement> | undefined;
+      if (sm?.supplier_id && blockedSupplierIds.has(sm.supplier_id)) {
+        continue;
+      }
+    } else if (item.entity_type === 'inventory_movement') {
+      const im = item.payload as Partial<InventoryMovement> | undefined;
+      if (im?.product_id && blockedProductIds.has(im.product_id)) {
         continue;
       }
     }
@@ -531,6 +613,7 @@ async function executeSyncQueue(options?: { forceFullPull?: boolean }): Promise<
               updated_at: new Date().toISOString(),
             });
             await idbPut('sales', { ...sale, synced: true });
+            unblockConfirmedParent(item);
             continue;
           }
           await idbPut('sales', { ...sale, synced: true });
@@ -798,6 +881,7 @@ async function executeSyncQueue(options?: { forceFullPull?: boolean }): Promise<
           throw new Error(`Operación sin manejador en Ruta A: ${item.entity_type}`);
         }
 
+        unblockConfirmedParent(item);
         await idbDelete('sync_queue', item.id);
         succeeded++;
         continue;
@@ -824,6 +908,7 @@ async function executeSyncQueue(options?: { forceFullPull?: boolean }): Promise<
             updated_at: new Date().toISOString(),
           });
           await idbPut('sales', { ...sale, synced: true });
+          unblockConfirmedParent(item);
           continue;
         }
 
@@ -951,6 +1036,21 @@ async function executeSyncQueue(options?: { forceFullPull?: boolean }): Promise<
 
       if (!supabaseConfirmed) {
         throw new Error(`Operación sin manejador en Supabase: ${item.entity_type}`);
+      }
+
+      if (item.entity_type === 'sale') {
+        const s = item.payload as Partial<Sale> | undefined;
+        if (s?.client_tx_id || item.client_tx_id) blockedSaleClientTxIds.delete(s?.client_tx_id || item.client_tx_id);
+        if (s?.id) blockedSaleIds.delete(s.id);
+      } else if (item.entity_type === 'customer_upsert') {
+        const c = item.payload as Partial<Customer> | undefined;
+        if (c?.id) blockedCustomerIds.delete(c.id);
+      } else if (item.entity_type === 'supplier_upsert') {
+        const sup = item.payload as Partial<Supplier> | undefined;
+        if (sup?.id) blockedSupplierIds.delete(sup.id);
+      } else if (item.entity_type === 'product_upsert') {
+        const prod = item.payload as Partial<Product> | undefined;
+        if (prod?.id) blockedProductIds.delete(prod.id);
       }
 
       await idbDelete('sync_queue', item.id);

@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { Suspense, lazy } from 'react';
 import { AppProvider, useApp } from './context/AppContext';
 import { Layout } from './components/Layout';
 import { DashboardPage } from './pages/DashboardPage';
@@ -7,12 +7,17 @@ import { ProductsPage } from './pages/ProductsPage';
 import { InventoryPage } from './pages/InventoryPage';
 import { CashPage } from './pages/CashPage';
 import { SalesHistoryPage } from './pages/SalesHistoryPage';
-import { ReportsPage } from './pages/ReportsPage';
-import { StudioAdminPage } from './pages/StudioAdminPage';
 import { SyncStatusPage } from './pages/SyncStatusPage';
 import { SuppliersPurchasesPage } from './pages/SuppliersPurchasesPage';
 import { CustomersPage } from './pages/CustomersPage';
 import { SettingsPage } from './pages/SettingsPage';
+
+const ReportsPage = lazy(() =>
+  import('./pages/ReportsPage').then((m) => ({ default: m.ReportsPage }))
+);
+const StudioAdminPage = lazy(() =>
+  import('./pages/StudioAdminPage').then((m) => ({ default: m.StudioAdminPage }))
+);
 
 const MainRouter: React.FC = () => {
   const { page, loading, permissions } = useApp();
@@ -50,11 +55,17 @@ const MainRouter: React.FC = () => {
       {page === 'suppliers' && <SuppliersPurchasesPage />}
       {page === 'customers' && <CustomersPage />}
       {page === 'sales' && <SalesHistoryPage />}
-      {page === 'reports' && <ReportsPage />}
+      {page === 'reports' && (
+        <Suspense fallback={<div className="card">Cargando informes...</div>}>
+          <ReportsPage />
+        </Suspense>
+      )}
       {page === 'sync' && <SyncStatusPage />}
       {page === 'studio' && (
         permissions.canManageSettings || permissions.canManageBackups ? (
-          <StudioAdminPage />
+          <Suspense fallback={<div className="card">Cargando Studio Servidor...</div>}>
+            <StudioAdminPage />
+          </Suspense>
         ) : (
           <div className="card">
             <h3 style={{ marginTop: 0 }}>Acceso restringido</h3>
