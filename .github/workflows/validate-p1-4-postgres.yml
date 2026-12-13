@@ -124,7 +124,12 @@ jobs:
           HIST_COMMIT="868c6d8d8d50559dc0b6b6ea13c61dc04b2975f7"
 
           if ! git cat-file -e "${HIST_COMMIT}^{commit}" 2>/dev/null; then
-            echo "ERROR: El commit histórico requerido ${HIST_COMMIT} no existe en el historial Git."
+            echo "Commit ${HIST_COMMIT} no presente tras checkout; intentando fetch explícito desde origin..."
+            git fetch --no-tags origin "${HIST_COMMIT}" || true
+          fi
+
+          if ! git cat-file -e "${HIST_COMMIT}^{commit}" 2>/dev/null; then
+            echo "ERROR: El commit histórico requerido ${HIST_COMMIT} no existe en el historial Git (is-shallow=$(git rev-parse --is-shallow-repository 2>/dev/null || echo unknown))."
             exit 1
           fi
 
