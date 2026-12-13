@@ -306,6 +306,10 @@ test('M3: validateCashMovementPayload y validatePurchasePayload rechazan montos 
     helpers.validateCashMovementPayload({ client_tx_id: 'c3', sesion_id: 's1', tipo: 'expense', monto: 50, motivo: 'Retiro' }).valid,
     true
   );
+  assert.equal(
+    helpers.validateCashMovementPayload({ client_tx_id: 'c4', sesion_id: 's1', tipo: 'withdrawal', monto: 50, motivo: 'Retiro de caja' }).valid,
+    true
+  );
 
   assert.equal(
     helpers.validatePurchasePayload({

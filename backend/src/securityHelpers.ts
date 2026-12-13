@@ -212,7 +212,7 @@ export function validateClientAuditPayload(a: Record<string, unknown>): {
 export function validateCashMovementPayload(cm: Record<string, unknown>): {
   valid: boolean;
   error?: string;
-  tipo?: 'income' | 'expense';
+  tipo?: 'income' | 'expense' | 'withdrawal';
   monto?: number;
   metodo_pago?: string;
   motivo?: string;
@@ -227,8 +227,8 @@ export function validateCashMovementPayload(cm: Record<string, unknown>): {
   if (!clientTxId || !sesionId) {
     return { valid: false, error: 'Movimiento de caja inválido: faltan identificadores.' };
   }
-  if (tipo !== 'income' && tipo !== 'expense') {
-    return { valid: false, error: 'Tipo de movimiento de caja inválido (solo income o expense).' };
+  if (tipo !== 'income' && tipo !== 'expense' && tipo !== 'withdrawal') {
+    return { valid: false, error: 'Tipo de movimiento de caja inválido (solo income, expense o withdrawal).' };
   }
   if (!Number.isFinite(monto) || monto <= 0) {
     return { valid: false, error: 'El monto del movimiento de caja debe ser un número mayor a cero.' };
