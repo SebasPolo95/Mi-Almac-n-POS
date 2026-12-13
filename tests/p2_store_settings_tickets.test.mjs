@@ -121,7 +121,13 @@ export async function idbDelete(storeName, id) {
   globalThis.__P2_IDB_BACKING__ = backingStore;
   const idbPath = writeTmpModule('.tmp_p2_idb.mjs', idbStub);
 
-  const calcSrc = fs.readFileSync(path.join(ROOT, 'tests/.tmp_posCalculations.mjs'), 'utf8');
+  let calcSrc = fs.readFileSync(path.join(ROOT, 'src/utils/posCalculations.ts'), 'utf8');
+  calcSrc = calcSrc.replace(/import\s+\{[^}]+\}\s+from\s+['"][^'"]+['"];?\n?/g, '');
+  calcSrc = calcSrc.replace(/export\s+interface\s+\w+\s*\{[\s\S]*?\n\}/g, '');
+  calcSrc = calcSrc.replace(/function\s+(\w+)\(([^)]*)\)\s*:\s*(?:\w+\s*&\s*\{[^}]+\}|[^{]+)\s*\{/g, (_, fn, args) => {
+    const clean = args.split(',').map((a) => a.trim().split(':')[0].replace(/\?$/, '').trim()).filter(Boolean).join(', ');
+    return `function ${fn}(${clean}) {`;
+  });
   const calcPath = writeTmpModule('.tmp_p2_calc.mjs', calcSrc);
 
   const formatPath = writeTmpModule('.tmp_p2_format.mjs', `
