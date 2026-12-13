@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Shield, Users, RefreshCw, Store, Database, LogIn, LogOut, Edit2, KeyRound } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { SafeUserProfile, UserRole } from '../types';
@@ -45,6 +45,8 @@ export const SettingsPage: React.FC = () => {
   const [allowNegStock, setAllowNegStock] = useState(settings?.allow_negative_stock || false);
   const [storeErrors, setStoreErrors] = useState<StoreSettingsValidationErrors>({});
   const [storeSavedNotice, setStoreSavedNotice] = useState(false);
+  const isStoreDirtyRef = useRef(false);
+  const lastSettingsUpdatedAtRef = useRef<string | null>(null);
 
   const [users, setUsers] = useState<SafeUserProfile[]>([]);
   const [newUserName, setNewUserName] = useState('');
@@ -64,15 +66,17 @@ export const SettingsPage: React.FC = () => {
   const [supaPassword, setSupaPassword] = useState('');
 
   useEffect(() => {
-    if (settings) {
-      setStoreName(settings.store_name);
-      setAddress(settings.address);
-      setPhone(settings.phone);
-      setCuitInternal(settings.cuit_internal || '');
-      setTicketFooter(settings.ticket_footer);
-      setTicketWidth(settings.ticket_width_mm);
-      setAllowNegStock(settings.allow_negative_stock);
-    }
+    if (!settings) return;
+    if (isStoreDirtyRef.current) return;
+    if (lastSettingsUpdatedAtRef.current === settings.updated_at) return;
+    lastSettingsUpdatedAtRef.current = settings.updated_at;
+    setStoreName(settings.store_name);
+    setAddress(settings.address);
+    setPhone(settings.phone);
+    setCuitInternal(settings.cuit_internal || '');
+    setTicketFooter(settings.ticket_footer);
+    setTicketWidth(settings.ticket_width_mm);
+    setAllowNegStock(settings.allow_negative_stock);
   }, [settings]);
 
   useEffect(() => {
@@ -115,6 +119,8 @@ export const SettingsPage: React.FC = () => {
         },
         currentUser?.full_name || 'Admin'
       );
+      isStoreDirtyRef.current = false;
+      lastSettingsUpdatedAtRef.current = null;
       await refreshData();
       if (navigator.onLine) triggerSync();
       setStoreSavedNotice(true);
@@ -454,6 +460,7 @@ export const SettingsPage: React.FC = () => {
               placeholder="Ej: Almacén Don Julio"
               value={storeName}
               onChange={(e) => {
+                isStoreDirtyRef.current = true;
                 setStoreName(e.target.value);
                 setStoreSavedNotice(false);
                 if (storeErrors.store_name) {
@@ -477,7 +484,8 @@ export const SettingsPage: React.FC = () => {
                 placeholder="Ej: 351-555-1234"
                 value={phone}
                 onChange={(e) => {
-                  setPhone(e.target.value);
+                  isStoreDirtyRef.current = true;
+                setPhone(e.target.value);
                   setStoreSavedNotice(false);
                 }}
                 disabled={!permissions.canManageSettings}
@@ -491,7 +499,8 @@ export const SettingsPage: React.FC = () => {
                 maxLength={13}
                 value={cuitInternal}
                 onChange={(e) => {
-                  setCuitInternal(formatCuitInput(e.target.value));
+                  isStoreDirtyRef.current = true;
+                setCuitInternal(formatCuitInput(e.target.value));
                   setStoreSavedNotice(false);
                   if (storeErrors.cuit_internal) {
                     setStoreErrors((prev) => ({ ...prev, cuit_internal: undefined }));
@@ -513,6 +522,7 @@ export const SettingsPage: React.FC = () => {
               placeholder="Ej: Av. San Martín 450"
               value={address}
               onChange={(e) => {
+                isStoreDirtyRef.current = true;
                 setAddress(e.target.value);
                 setStoreSavedNotice(false);
               }}
@@ -525,6 +535,7 @@ export const SettingsPage: React.FC = () => {
               className="select"
               value={ticketWidth}
               onChange={(e) => {
+                isStoreDirtyRef.current = true;
                 setTicketWidth(Number(e.target.value) === 58 ? 58 : 80);
                 setStoreSavedNotice(false);
               }}
@@ -540,6 +551,7 @@ export const SettingsPage: React.FC = () => {
               className="input"
               value={ticketFooter}
               onChange={(e) => {
+                isStoreDirtyRef.current = true;
                 setTicketFooter(e.target.value);
                 setStoreSavedNotice(false);
               }}
@@ -598,6 +610,7 @@ export const SettingsPage: React.FC = () => {
               type="checkbox"
               checked={allowNegStock}
               onChange={(e) => {
+                isStoreDirtyRef.current = true;
                 setAllowNegStock(e.target.checked);
                 setStoreSavedNotice(false);
               }}
