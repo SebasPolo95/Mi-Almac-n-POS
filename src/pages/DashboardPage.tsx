@@ -11,9 +11,24 @@ import {
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { formatARS, formatDateTimeAR, isSameLocalDay } from '../utils/format';
+import { computeOperationalAlerts } from '../utils/posAlerts';
 
 export const DashboardPage: React.FC = () => {
-  const { sales, products, cashAvailableNow, openCashSession, setPage, permissions, settings } = useApp();
+  const {
+    sales,
+    products,
+    cashAvailableNow,
+    openCashSession,
+    setPage,
+    permissions,
+    settings,
+    syncQueue,
+    customers,
+    customerMovements,
+    suppliers,
+    supplierMovements,
+    cashSessions,
+  } = useApp();
 
   const todaySales = useMemo(
     () => sales.filter((s) => s.status === 'completed' && isSameLocalDay(s.created_at)),
@@ -28,6 +43,20 @@ export const DashboardPage: React.FC = () => {
   const todayGrossProfit = useMemo(
     () => todaySales.reduce((acc, s) => acc + (s.total - s.total_cost), 0),
     [todaySales]
+  );
+
+  const operationalAlerts = useMemo(
+    () =>
+      computeOperationalAlerts({
+        products,
+        syncQueue,
+        customers,
+        customerMovements,
+        suppliers,
+        supplierMovements,
+        cashSessions,
+      }),
+    [products, syncQueue, customers, customerMovements, suppliers, supplierMovements, cashSessions]
   );
 
   const lowStockProducts = useMemo(
@@ -137,6 +166,43 @@ export const DashboardPage: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {operationalAlerts.length > 0 && (
+        <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <h3 style={{ margin: 0, display: 'flex', alignItems: 'center', gap: 8, fontSize: '1rem' }}>
+            <AlertTriangle size={18} style={{ color: 'var(--warning)' }} /> Alertas operativas ({operationalAlerts.length})
+          </h3>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            {operationalAlerts.map((al) => (
+              <div
+                key={al.id}
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: 12,
+                  flexWrap: 'wrap',
+                  padding: '8px 12px',
+                  borderRadius: 8,
+                  border: '1px solid var(--border)',
+                }}
+              >
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: '0.9rem' }}>{al.title}</div>
+                  <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>{al.detail}</div>
+                </div>
+                <button
+                  className="btn btn-outline"
+                  style={{ minHeight: 32, padding: '4px 10px', fontSize: '0.8rem' }}
+                  onClick={() => setPage(al.targetPage)}
+                >
+                  Revisar
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Gráfico de ventas + Productos con stock bajo */}
       <div className="grid-2">

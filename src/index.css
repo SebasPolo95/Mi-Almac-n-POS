@@ -702,6 +702,12 @@ tbody tr:hover {
     font-size: 12px !important;
     color: #000000 !important;
     background: #ffffff !important;
+    page-break-inside: avoid !important;
+  }
+  #printable-ticket[data-ticket-width="58"] {
+    max-width: 58mm !important;
+    padding: 2.5mm !important;
+    font-size: 11px !important;
   }
   .no-print {
     display: none !important;

@@ -180,17 +180,51 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Suscripción en tiempo real (WebSocket + LISTEN/NOTIFY) y respaldo por polling incremental
   useEffect(() => {
+    let catalogDebounceTimer: number | null = null;
+    let catalogPullInFlight = false;
+    let catalogPullQueued = false;
+
+    const runCoalescedCatalogPull = async () => {
+      if (catalogPullInFlight) {
+        catalogPullQueued = true;
+        return;
+      }
+      catalogPullInFlight = true;
+      try {
+        await pullCatalogIncremental(false);
+        await refreshData();
+      } finally {
+        catalogPullInFlight = false;
+        if (catalogPullQueued) {
+          catalogPullQueued = false;
+          void runCoalescedCatalogPull();
+        }
+      }
+    };
+
     const unsubscribe =
       isSelfHostedBackendConfigured && getBackendToken()
         ? subscribePosRealtime(
-            async (evt) => {
+            (evt) => {
               const payload = evt as { evento?: string };
               if (payload?.evento === 'producto_actualizado') {
-                await pullCatalogIncremental(false);
-                await refreshData();
+                if (catalogDebounceTimer !== null) {
+                  window.clearTimeout(catalogDebounceTimer);
+                }
+                catalogDebounceTimer = window.setTimeout(() => {
+                  catalogDebounceTimer = null;
+                  void runCoalescedCatalogPull();
+                }, 400);
               }
             },
-            (connected) => setRealtimeConnected(connected)
+            (connected) => setRealtimeConnected(connected),
+            {
+              onReconnect: () => {
+                if (navigator.onLine) {
+                  void triggerSync();
+                }
+              },
+            }
           )
         : () => {};
 
@@ -201,10 +235,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }, 45000);
 
     return () => {
+      if (catalogDebounceTimer !== null) {
+        window.clearTimeout(catalogDebounceTimer);
+      }
       unsubscribe();
       window.clearInterval(timer);
     };
-  }, [refreshData, triggerSync]);
+  }, [currentUser?.id, refreshData, triggerSync]);
 
   useEffect(() => {
     const onOnline = () => {

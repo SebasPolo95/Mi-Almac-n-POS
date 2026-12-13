@@ -197,7 +197,14 @@ export const SyncStatusPage: React.FC = () => {
                     </td>
                     <td>{item.attempts}</td>
                     <td style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
-                      {item.last_error || 'En espera de conexión/envío'}
+                      <div>{item.last_error || 'En espera de conexión/envío'}</div>
+                      {(item.error_kind || item.next_retry_at) && (
+                        <div style={{ fontSize: '0.74rem', marginTop: 2 }}>
+                          {item.error_kind ? `Tipo: ${item.error_kind}` : ''}
+                          {item.error_kind && item.next_retry_at ? ' • ' : ''}
+                          {item.next_retry_at ? `Próx. intento: ${formatDateTimeAR(item.next_retry_at)}` : ''}
+                        </div>
+                      )}
                     </td>
                     <td className="text-right">
                       <div style={{ display: 'inline-flex', gap: 6 }}>
@@ -206,7 +213,15 @@ export const SyncStatusPage: React.FC = () => {
                             className="btn btn-outline"
                             style={{ minHeight: 30, padding: '4px 8px', fontSize: '0.78rem' }}
                             onClick={async () => {
-                              await idbPut('sync_queue', { ...item, status: 'pending', updated_at: new Date().toISOString() });
+                              await idbPut('sync_queue', {
+                                ...item,
+                                status: 'pending',
+                                next_retry_at: undefined,
+                                error_kind: undefined,
+                                http_status: undefined,
+                                last_error: undefined,
+                                updated_at: new Date().toISOString(),
+                              });
                               await triggerSync();
                             }}
                           >

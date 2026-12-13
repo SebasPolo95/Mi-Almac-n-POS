@@ -45,6 +45,7 @@ export const TicketModal: React.FC<TicketModalProps> = ({ sale, settings, onClos
 
         <div
           id="printable-ticket"
+          data-ticket-width={settings?.ticket_width_mm === 58 ? "58" : "80"}
           style={{
             width: '100%',
             maxWidth: ticketWidth,
@@ -72,6 +73,7 @@ export const TicketModal: React.FC<TicketModalProps> = ({ sale, settings, onClos
             <div>Operación: <strong>{sale.receipt_number}</strong></div>
             <div>Fecha: {formatDateTimeAR(sale.created_at)}</div>
             <div>Cajero: {sale.user_name}</div>
+            {sale.customer_name && <div>Cliente: {sale.customer_name}</div>}
             {sale.status !== 'completed' && (
               <div style={{ color: '#dc2626', fontWeight: 800, marginTop: 4 }}>
                 ESTADO: {sale.status === 'voided' ? 'ANULADA' : 'DEVUELTA'} ({sale.void_reason})
@@ -89,6 +91,11 @@ export const TicketModal: React.FC<TicketModalProps> = ({ sale, settings, onClos
                   </span>
                   <span>{formatARS(item.subtotal)}</span>
                 </div>
+                {item.discount > 0 && (
+                  <div style={{ fontSize: '0.75rem', textAlign: 'right', color: '#475569' }}>
+                    Desc. ítem: -{formatARS(item.discount)}
+                  </div>
+                )}
               </div>
             ))}
           </div>

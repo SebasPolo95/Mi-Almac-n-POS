@@ -658,7 +658,8 @@ export async function backendRequestWsTicket(): Promise<string> {
 
 export function subscribePosRealtime(
   onEvent: (data: unknown) => void,
-  onStatusChange?: (connected: boolean) => void
+  onStatusChange?: (connected: boolean) => void,
+  options?: { onReconnect?: () => void; dedupWindowMs?: number }
 ): () => void {
   if (!BACKEND_URL) return () => {};
   const token = getBackendToken();
@@ -668,21 +669,71 @@ export function subscribePosRealtime(
   let ws: WebSocket | null = null;
   let retryTimer: number | null = null;
   let attempt = 0;
+  let hasConnectedOnce = false;
+  let wasDisconnected = false;
+
+  const dedupWindowMs = Math.max(250, options?.dedupWindowMs ?? 2500);
+  const seenEvents = new Map<string, number>();
+
+  const isDuplicateEvent = (parsed: unknown): boolean => {
+    const now = Date.now();
+    if (seenEvents.size > 200) {
+      for (const [k, ts] of seenEvents.entries()) {
+        if (now - ts > dedupWindowMs) seenEvents.delete(k);
+      }
+      if (seenEvents.size > 200) {
+        const oldestKey = seenEvents.keys().next().value;
+        if (oldestKey !== undefined) seenEvents.delete(oldestKey);
+      }
+    }
+    const obj = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+    const sig = obj
+      ? `${String(obj.evento || '')}:${String(obj.id || obj.product_id || '')}:${String(obj.updated_at || obj.timestamp || '')}`
+      : String(parsed);
+    const prevTs = seenEvents.get(sig);
+    if (prevTs !== undefined && now - prevTs < dedupWindowMs) {
+      return true;
+    }
+    seenEvents.set(sig, now);
+    return false;
+  };
+
+  const scheduleReconnect = (customDelayMs?: number) => {
+    if (closed) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return;
+    }
+    if (retryTimer !== null) {
+      window.clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    attempt = Math.min(attempt + 1, 6);
+    const delay = customDelayMs ?? Math.min(30000, 1000 * Math.pow(2, attempt));
+    retryTimer = window.setTimeout(() => {
+      retryTimer = null;
+      void connect();
+    }, delay);
+  };
 
   const connect = async () => {
     if (closed) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      onStatusChange?.(false);
+      wasDisconnected = true;
+      return;
+    }
     const currentToken = getBackendToken();
-    if (!currentToken) return;
+    if (!currentToken) {
+      onStatusChange?.(false);
+      return;
+    }
     let ticket = '';
     try {
       ticket = await backendRequestWsTicket();
     } catch {
       onStatusChange?.(false);
-      if (!closed) {
-        attempt = Math.min(attempt + 1, 6);
-        const delay = Math.min(30000, 1000 * Math.pow(2, attempt));
-        retryTimer = window.setTimeout(connect, delay);
-      }
+      wasDisconnected = true;
+      scheduleReconnect();
       return;
     }
     if (closed || !ticket) return;
@@ -691,23 +742,37 @@ export function subscribePosRealtime(
 
     ws.onopen = () => {
       attempt = 0;
+      const shouldCatchUp = hasConnectedOnce && wasDisconnected;
+      hasConnectedOnce = true;
+      wasDisconnected = false;
       onStatusChange?.(true);
+      if (shouldCatchUp) {
+        options?.onReconnect?.();
+      }
     };
 
     ws.onmessage = (evt) => {
       try {
-        onEvent(JSON.parse(evt.data));
+        const parsed = JSON.parse(evt.data);
+        if (!isDuplicateEvent(parsed)) {
+          onEvent(parsed);
+        }
       } catch {
         // Ignorar mensaje no JSON
       }
     };
 
-    ws.onclose = () => {
+    ws.onclose = (evt) => {
       onStatusChange?.(false);
+      wasDisconnected = true;
       if (closed) return;
-      attempt = Math.min(attempt + 1, 6);
-      const delay = Math.min(30000, 1000 * Math.pow(2, attempt));
-      retryTimer = window.setTimeout(connect, delay);
+      if (evt?.code === 4001 || evt?.code === 4003) {
+        // Sesión/ticket rechazado: esperar más antes de reintentar (y solo si sigue habiendo token)
+        if (!getBackendToken()) return;
+        scheduleReconnect(15000);
+        return;
+      }
+      scheduleReconnect();
     };
 
     ws.onerror = () => {
@@ -715,10 +780,30 @@ export function subscribePosRealtime(
     };
   };
 
-  connect();
+  const handleOnline = () => {
+    if (closed) return;
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+    attempt = 0;
+    if (retryTimer !== null) {
+      window.clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    void connect();
+  };
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener('online', handleOnline);
+  }
+
+  void connect();
 
   return () => {
     closed = true;
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('online', handleOnline);
+    }
     if (retryTimer !== null) window.clearTimeout(retryTimer);
     ws?.close();
   };

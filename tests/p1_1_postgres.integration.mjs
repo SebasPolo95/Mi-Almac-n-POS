@@ -747,3 +747,16 @@ test('8. P2.1: Concurrencia optimista 409 en proveedores/clientes y limpieza seg
   assert.equal(adminCleanup.data.ok, true);
   assert.equal(adminCleanup.data.grace_minutes, 60);
 });
+
+test('9. P2.2: Emisión segura de tickets WebSocket de un solo uso contra backend real', async () => {
+  const unauth = await api('/api/auth/ws-ticket', { method: 'POST' });
+  assert.equal(unauth.status, 401);
+
+  const t1 = await api('/api/auth/ws-ticket', { method: 'POST', token: tokens.cajero });
+  const t2 = await api('/api/auth/ws-ticket', { method: 'POST', token: tokens.cajero });
+  assert.equal(t1.status, 200);
+  assert.equal(t2.status, 200);
+  assert.ok(t1.data.ticket && t2.data.ticket);
+  assert.notEqual(t1.data.ticket, t2.data.ticket);
+  assert.equal(t1.data.expires_in_ms, 30000);
+});

@@ -118,11 +118,14 @@ export function buildDigitalTicketText(sale: Sale, settings?: Partial<StoreSetti
     header.legend,
     `Comprobante Interno N°: ${sale.receipt_number}`,
     `Fecha: ${formatDateTimeAR(sale.created_at)}`,
+    sale.customer_name ? `Cliente: ${sale.customer_name}` : '',
     '--------------------------------',
     ...sale.items.map(
       (it) => `${it.quantity} x ${it.product_name} (${formatARS(it.unit_price)}) = ${formatARS(it.subtotal)}`
     ),
     '--------------------------------',
+    sale.discount_total > 0 ? `Subtotal: ${formatARS(sale.subtotal)}` : '',
+    sale.discount_total > 0 ? `Descuento: -${formatARS(sale.discount_total)}` : '',
     `TOTAL: ${formatARS(sale.total)}`,
     ...sale.payments.map((p) => `${PAYMENT_METHOD_LABELS[p.method]}: ${formatARS(p.amount)}`),
     sale.change_given > 0 ? `Vuelto: ${formatARS(sale.change_given)}` : '',
