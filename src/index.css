@@ -733,5 +733,12 @@ tbody tr:hover {
   .topbar > div:first-child { flex: 1 1 100%; min-width: 0; }
   .topbar h1, .topbar .topbar-title { font-size: 1.1rem; line-height: 1.25; white-space: normal; }
   .topbar-status { width: 100%; flex-wrap: wrap; justify-content: flex-start; gap: 8px; }
-  .table-wrap td { white-space: normal; word-break: break-word; }
+  .table-wrap td { white-space: normal; overflow-wrap: break-word; }
+}
+
+/* gaevo-print-badge-fix */
+.badge { white-space: nowrap; }
+@media print {
+  html, body, #root, .app-shell, .modal-backdrop { background: #ffffff !important; color: #000000 !important; }
+  #printable-ticket { position: fixed !important; left: 50% !important; top: 8mm !important; transform: translateX(-50%) !important; margin: 0 auto !important; background: #ffffff !important; color: #000000 !important; box-shadow: none !important; }
 }

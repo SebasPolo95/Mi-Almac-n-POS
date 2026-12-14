@@ -222,6 +222,10 @@ export const PosPage: React.FC = () => {
   };
 
   const handleConfirmSale = async () => {
+    if (!openCashSession) {
+      notify('La caja está cerrada. Abrí la caja antes de registrar una venta.', 'error');
+      return;
+    }
     if (submitting) return;
     if (!permissions.canSell) {
       notify('Tu rol no tiene permiso para registrar ventas.', 'error');
@@ -312,10 +316,8 @@ export const PosPage: React.FC = () => {
           }}
         >
           <span>
-            La caja está cerrada. Podés abrirla ahora para vincular los cobros en efectivo.
+            La caja está cerrada. Abrí la caja antes de registrar una venta.
           </span>
-          {!openCashSession && <div style={{ padding: '10px 12px', borderRadius: 8, background: 'rgba(239,68,68,0.14)', border: '1px solid rgba(239,68,68,0.45)', color: '#fca5a5', fontSize: '0.85rem', marginBottom: 10 }}>La caja está cerrada. Abrí un turno en el módulo <strong>Caja</strong> para poder facturar.</div>}
-          {!openCashSession && <div style={{ padding: '10px 12px', borderRadius: 8, background: 'rgba(239,68,68,0.14)', border: '1px solid rgba(239,68,68,0.45)', color: '#fca5a5', fontSize: '0.85rem', marginBottom: 10 }}>La caja está cerrada. Abrí un turno en el módulo <strong>Caja</strong> para poder facturar.</div>}
           <button type="button" className="btn btn-primary" onClick={() => setPage('cash')}>
             Ir a Abrir Caja
           </button>
@@ -644,7 +646,7 @@ export const PosPage: React.FC = () => {
 
           <button
             className="btn btn-accent btn-lg"
-            disabled={submitting || cart.length === 0}
+            disabled={!openCashSession || submitting || cart.length === 0}
             onClick={handleConfirmSale}
           >
             <CheckCircle2 size={22} />
