@@ -1,0 +1,70 @@
+[1mdiff --git a/tests/p1_1_postgres.integration.mjs b/tests/p1_1_postgres.integration.mjs[m
+[1mindex 14fd98f..0e21cce 100644[m
+[1m--- a/tests/p1_1_postgres.integration.mjs[m
+[1m+++ b/tests/p1_1_postgres.integration.mjs[m
+[36m@@ -449,22 +449,58 @@[m [mtest('C. Caja: sesiones y movimientos posteriores a la apertura se descargan inc[m
+ });[m
+ [m
+ test('D. Cursores: solapamiento de 5 segundos y no duplicación en consultas repetidas', async () => {[m
+[31m-  const prodPull = await api('/api/productos/sync', { token: tokens.admin });[m
+[31m-  assert.equal(prodPull.status, 200);[m
+[31m-  const prodRow = prodPull.data.products.find((p) => p.id === state.productId);[m
+[31m-  assert.ok(prodRow);[m
+[32m+[m[32m  // 1) Obtener cursor base previo al cambio[m
+[32m+[m[32m  const basePull = await api('/api/productos/sync', { token: tokens.admin });[m
+[32m+[m[32m  assert.equal(basePull.status, 200);[m
+ [m
+[31m-  // Solicitar con cursor 3 segundos posterior al server_time actual -> gracias al solapamiento de 5s debe seguir trayéndolo[m
+[31m-  const future3s = new Date(Date.parse(prodPull.data.server_time) + 3000).toISOString();[m
+[32m+[m[32m  // 2) Crear/actualizar un producto dentro de una ventana temporal controlada[m
+[32m+[m[32m  const overlapProdId = crypto.randomUUID();[m
+[32m+[m[32m  const createOverlapRes = await api('/api/productos', {[m
+[32m+[m[32m    method: 'POST',[m
+[32m+[m[32m    token: tokens.admin,[m
+[32m+[m[32m    body: {[m
+[32m+[m[32m      id: overlapProdId,[m
+[32m+[m[32m      nombre: `Producto Solapamiento ${RUN_ID}`,[m
+[32m+[m[32m      codigo_barras: `7799${Date.now().toString().slice(-7)}`,[m
+[32m+[m[32m      codigo_interno: `OVL-${RUN_ID}`,[m
+[32m+[m[32m      categoria: 'Almacén',[m
+[32m+[m[32m      precio_costo: 500,[m
+[32m+[m[32m      precio_venta: 800,[m
+[32m+[m[32m      stock_actual: 10,[m
+[32m+[m[32m      stock_minimo: 2,[m
+[32m+[m[32m      activo: true,[m
+[32m+[m[32m    },[m
+[32m+[m[32m  });[m
+[32m+[m[32m  assert.equal(createOverlapRes.status, 200);[m
+[32m+[m
+[32m+[m[32m  // 3) Obtener cursor inmediatamente posterior al cambio (actualizado_en <= server_time)[m
+[32m+[m[32m  const afterCreatePull = await api('/api/productos/sync', { token: tokens.admin });[m
+[32m+[m[32m  assert.equal(afterCreatePull.status, 200);[m
+[32m+[m[32m  const prodRow = afterCreatePull.data.products.find((p) => p.id === overlapProdId);[m
+[32m+[m[32m  assert.ok(prodRow, 'Producto de solapamiento debe existir en /api/productos/sync');[m
+[32m+[m
+[32m+[m[32m  // 4) Consultar con cursor adelantado 3s (sin solapamiento no lo traería; con -5s sí lo recupera)[m
+[32m+[m[32m  const future3s = new Date(Date.parse(afterCreatePull.data.server_time) + 3000).toISOString();[m
+   const overlapPull = await api(`/api/productos/sync?updated_since=${encodeURIComponent(future3s)}`, {[m
+     token: tokens.admin,[m
+   });[m
+   assert.equal(overlapPull.status, 200);[m
+   assert.ok([m
+[31m-    overlapPull.data.products.some((p) => p.id === state.productId),[m
+[32m+[m[32m    overlapPull.data.products.some((p) => p.id === overlapProdId),[m
+     'Solapamiento de 5 segundos debe recuperar registros dentro de la ventana'[m
+   );[m
+ [m
+[32m+[m[32m  // 5) Control negativo: cursor adelantado 10s (fuera de la ventana de 5s) no debe devolverlo[m
+[32m+[m[32m  const future10s = new Date(Date.parse(afterCreatePull.data.server_time) + 10000).toISOString();[m
+[32m+[m[32m  const outsidePull = await api(`/api/productos/sync?updated_since=${encodeURIComponent(future10s)}`, {[m
+[32m+[m[32m    token: tokens.admin,[m
+[32m+[m[32m  });[m
+[32m+[m[32m  assert.equal(outsidePull.status, 200);[m
+[32m+[m[32m  assert.ok([m
+[32m+[m[32m    !outsidePull.data.products.some((p) => p.id === overlapProdId),[m
+[32m+[m[32m    'Fuera de la ventana de 5 segundos no debe recuperar el registro'[m
+[32m+[m[32m  );[m
+[32m+[m
+   // Consultas repetidas con el mismo cursor no duplican al hacer merge por id / client_tx_id[m
+   const cmPullRepeat1 = await api('/api/caja/movimientos/sync', { token: tokens.admin });[m
+   const cmPullRepeat2 = await api('/api/caja/movimientos/sync', { token: tokens.admin });[m

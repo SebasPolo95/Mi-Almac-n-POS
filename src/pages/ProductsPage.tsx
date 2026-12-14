@@ -1,5 +1,6 @@
+import { BarcodeScannerModal } from '../components/BarcodeScannerModal';
 import React, { useMemo, useRef, useState } from 'react';
-import { Plus, Download, Upload, Edit2, Power, Search, Star } from 'lucide-react';
+import { Plus, Download, Upload, Edit2, Power, Search, Camera, Star } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { Product } from '../types';
 import { toggleProductActive, toggleProductFavorite, upsertProduct } from '../db/repository';
@@ -48,6 +49,7 @@ const EMPTY_FORM: ProductFormState = {
 export const ProductsPage: React.FC = () => {
   const { products, currentUser, permissions, refreshData, triggerSync, notify } = useApp();
   const [search, setSearch] = useState('');
+  const [scannerMode, setScannerMode] = useState<null | 'search' | 'barcode'>(null);
   const [showInactive, setShowInactive] = useState(false);
   const [editing, setEditing] = useState<ProductFormState | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -334,12 +336,12 @@ export const ProductsPage: React.FC = () => {
               </div>
 
               <div>
-                <label className="label">Código de barras</label>
+                <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end' }}><div style={{ flex: 1 }}><label className="label">Código de barras</label>
                 <input
                   className="input"
                   value={editing.barcode}
                   onChange={(e) => setEditing({ ...editing, barcode: e.target.value })}
-                />
+                /></div><button type="button" className="btn btn-secondary" title="Escanear código con cámara" onClick={() => setScannerMode('barcode')}><Camera size={18} /></button></div>
               </div>
 
               <div>
@@ -467,6 +469,7 @@ export const ProductsPage: React.FC = () => {
           </form>
         </div>
       )}
+      {scannerMode !== null && <BarcodeScannerModal onClose={() => setScannerMode(null)} onDetected={(code) => { if (scannerMode === 'search') setSearch(code); else if (scannerMode === 'barcode' && editing) setEditing({ ...editing, barcode: code }); setScannerMode(null); }} />}
     </div>
   );
 };

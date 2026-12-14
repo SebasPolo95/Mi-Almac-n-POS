@@ -23,6 +23,16 @@ import {
   validateStoreSettingsInput,
 } from '../utils/storeSettings';
 
+async function compressAvatarFile(file: File): Promise<string> {
+  const dataUrl = await new Promise<string>((res, rej) => { const fr = new FileReader(); fr.onload = () => res(String(fr.result || '')); fr.onerror = () => rej(new Error('err')); fr.readAsDataURL(file); });
+  const img = await new Promise<HTMLImageElement>((res, rej) => { const el = new Image(); el.onload = () => res(el); el.onerror = () => rej(new Error('err')); el.src = dataUrl; });
+  const size = 160, c = document.createElement('canvas'); c.width = size; c.height = size;
+  const ctx = c.getContext('2d'); if (!ctx) return dataUrl;
+  const m = Math.min(img.width, img.height);
+  ctx.drawImage(img, (img.width - m) / 2, (img.height - m) / 2, m, m, 0, 0, size, size);
+  return c.toDataURL('image/jpeg', 0.82);
+}
+
 export const SettingsPage: React.FC = () => {
   const {
     settings,
@@ -339,7 +349,7 @@ export const SettingsPage: React.FC = () => {
                   return (
                   <tr key={u.id}>
                     <td>
-                      <strong>{u.full_name}</strong>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>{u.avatar_url ? <img src={u.avatar_url} alt={u.full_name} style={{ width: 32, height: 32, borderRadius: '50%', objectFit: 'cover', flexShrink: 0 }} /> : <div style={{ width: 32, height: 32, borderRadius: '50%', background: 'rgba(56,189,248,0.16)', color: '#38bdf8', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 700, fontSize: '0.8rem', flexShrink: 0 }}>{u.full_name.slice(0, 2).toUpperCase()}</div>}<strong>{u.full_name}</strong></div>
                       <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>{u.email}</div>
                       {!u.active && <span className="badge badge-danger" style={{ marginTop: 4 }}>Inactivo</span>}
                     </td>
@@ -717,6 +727,7 @@ export const SettingsPage: React.FC = () => {
       </div>
 
       {/* Auditoría */}
+      {permissions.canViewReports && (
       <div className="card">
         <h3 style={{ marginTop: 0, display: 'flex', alignItems: 'center', gap: 8 }}>
           <Shield size={19} /> Registro de Auditoría (Inmutable)
@@ -747,11 +758,14 @@ export const SettingsPage: React.FC = () => {
         </div>
       </div>
 
+      )}
+
       {/* Modal para editar datos personales de usuario / administrador */}
       {editingUser && (
         <div className="modal-backdrop">
           <form className="modal-card" onSubmit={handleSaveUserEdit} style={{ maxWidth: 440, display: 'flex', flexDirection: 'column', gap: 12 }}>
             <h3 style={{ margin: 0 }}>Editar Datos del Operador</h3>
+            <div><label className="label">Foto de perfil (opcional)</label><div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>{editingUser.avatar_url ? <img src={editingUser.avatar_url} alt="Avatar" style={{ width: 52, height: 52, borderRadius: '50%', objectFit: 'cover' }} /> : <div style={{ width: 52, height: 52, borderRadius: '50%', background: 'rgba(56,189,248,0.14)', color: '#38bdf8', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 700 }}>{(editingUser.full_name || 'OP').slice(0, 2).toUpperCase()}</div>}<input type="file" accept="image/*" className="input" style={{ flex: 1, minWidth: 160 }} onChange={async (e) => { const f = e.target.files?.[0]; if (!f) return; try { const url = await compressAvatarFile(f); setEditingUser({ ...editingUser, avatar_url: url }); } catch {} }} />{editingUser.avatar_url && <button type="button" className="btn btn-secondary" onClick={() => setEditingUser({ ...editingUser, avatar_url: undefined })}>Quitar</button>}</div></div>
             <div>
               <label className="label">Nombre completo</label>
               <input

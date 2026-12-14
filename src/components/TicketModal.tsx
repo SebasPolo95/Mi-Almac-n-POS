@@ -1,3 +1,4 @@
+import { triggerPrint } from '../utils/printHelper';
 import React from 'react';
 import { Printer, FileDown, X, Copy } from 'lucide-react';
 import { PAYMENT_METHOD_LABELS, Sale, StoreSettings } from '../types';
@@ -15,7 +16,7 @@ export const TicketModal: React.FC<TicketModalProps> = ({ sale, settings, onClos
   const { notify } = useApp();
 
   const handlePrint = () => {
-    window.print();
+    triggerPrint();
   };
 
   const header = buildTicketHeaderData(settings);

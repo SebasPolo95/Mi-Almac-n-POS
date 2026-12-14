@@ -33,6 +33,46 @@ jobs:
           npx cap add android || true
           npx cap sync android
 
+      - name: Patch AndroidManifest CAMERA & MainActivity AndroidPrint
+        run: |
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+          if ! grep -q "android.permission.CAMERA" "$MANIFEST"; then
+            sed -i 's|<application|<uses-permission android:name="android.permission.CAMERA" />\n    <application|' "$MANIFEST"
+          fi
+          MAIN_ACT="android/app/src/main/java/ar/mialmacen/pos/MainActivity.java"
+          cat << 'JAVA' > "$MAIN_ACT"
+          package ar.mialmacen.pos;
+
+          import android.content.Context;
+          import android.os.Bundle;
+          import android.print.PrintAttributes;
+          import android.print.PrintManager;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.WebView;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+            @Override
+            public void onCreate(Bundle savedInstanceState) {
+              super.onCreate(savedInstanceState);
+              WebView webView = getBridge() != null ? getBridge().getWebView() : null;
+              if (webView != null) {
+                webView.addJavascriptInterface(new Object() {
+                  @JavascriptInterface
+                  public void printPage() {
+                    runOnUiThread(() -> {
+                      PrintManager printManager = (PrintManager) getSystemService(Context.PRINT_SERVICE);
+                      if (printManager != null) {
+                        printManager.print("GAEVO POS", webView.createPrintDocumentAdapter("GAEVO POS"), new PrintAttributes.Builder().build());
+                      }
+                    });
+                  }
+                }, "AndroidPrint");
+              }
+            }
+          }
+          JAVA
+
       - name: Inyectar íconos de GAEVO POS en Android
         run: |
           if ! command -v convert >/dev/null 2>&1; then

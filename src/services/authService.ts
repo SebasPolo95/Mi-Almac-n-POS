@@ -173,6 +173,7 @@ export function sanitizeUserProfile(u: LegacyUserRecord): SafeUserProfile {
   return {
     id: u.id,
     full_name: u.full_name,
+    avatar_url: u.avatar_url,
     email: u.email,
     role: isValidUserRole(u.role) ? u.role : 'cajero',
     has_pin: Boolean(u.pin_hash || u.has_pin),
@@ -591,6 +592,7 @@ export async function updateLocalUser(
   const clean: UserProfile = {
     id: existing.id,
     full_name: updated.full_name.trim() || existing.full_name || 'Usuario',
+    avatar_url: updated.avatar_url,
     email: updated.email.trim().toLowerCase() || existing.email,
     role: nextRole,
     active: nextActive,

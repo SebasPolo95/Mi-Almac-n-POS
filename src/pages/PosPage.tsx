@@ -298,6 +298,8 @@ export const PosPage: React.FC = () => {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [cart.length, submitting]);
+  const usesCuentaCorriente = payments.some((p) => p.method === 'cuenta_corriente');
+  const missingFiadoCustomer = usesCuentaCorriente && !selectedCustomerId;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
@@ -312,6 +314,8 @@ export const PosPage: React.FC = () => {
           <span>
             La caja está cerrada. Podés abrirla ahora para vincular los cobros en efectivo.
           </span>
+          {!openCashSession && <div style={{ padding: '10px 12px', borderRadius: 8, background: 'rgba(239,68,68,0.14)', border: '1px solid rgba(239,68,68,0.45)', color: '#fca5a5', fontSize: '0.85rem', marginBottom: 10 }}>La caja está cerrada. Abrí un turno en el módulo <strong>Caja</strong> para poder facturar.</div>}
+          {!openCashSession && <div style={{ padding: '10px 12px', borderRadius: 8, background: 'rgba(239,68,68,0.14)', border: '1px solid rgba(239,68,68,0.45)', color: '#fca5a5', fontSize: '0.85rem', marginBottom: 10 }}>La caja está cerrada. Abrí un turno en el módulo <strong>Caja</strong> para poder facturar.</div>}
           <button type="button" className="btn btn-primary" onClick={() => setPage('cash')}>
             Ir a Abrir Caja
           </button>
@@ -517,6 +521,7 @@ export const PosPage: React.FC = () => {
               className="select"
               value={selectedCustomerId}
               onChange={(e) => setSelectedCustomerId(e.target.value)}
+              style={missingFiadoCustomer ? { borderColor: 'var(--danger)', boxShadow: '0 0 0 1px var(--danger)' } : undefined}
             >
               <option value="">Consumidor Final (sin cuenta corriente)</option>
               {activeCustomers.map((c) => (
@@ -525,7 +530,7 @@ export const PosPage: React.FC = () => {
                 </option>
               ))}
             </select>
-          </div>
+            {missingFiadoCustomer && <div style={{ color: 'var(--danger)', fontSize: '0.8rem', marginTop: 4 }}>Seleccioná el cliente al que se le fía esta venta.</div>}</div>
 
           {/* Medios de pago combinables */}
           <div style={{ borderTop: '1px solid var(--border)', paddingTop: 10, display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -559,10 +564,24 @@ export const PosPage: React.FC = () => {
                   className="select"
                   value={pay.method}
                   onChange={(e) => {
-                    const next = [...payments];
-                    next[idx] = { ...next[idx], method: e.target.value as PaymentMethod };
-                    setPayments(next);
-                  }}
+                      const nextMethod = e.target.value as PaymentMethod;
+                      setPayments((prev) =>
+                        prev.map((item, i) =>
+                          i !== idx
+                            ? item
+                            : {
+                                ...item,
+                                method: nextMethod,
+                                amount:
+                                  prev.length === 1 &&
+                                  nextMethod === 'cuenta_corriente' &&
+                                  (!item.amount || item.amount === 0)
+                                    ? total
+                                    : item.amount,
+                              }
+                        )
+                      );
+                    }}
                 >
                   {PAYMENT_OPTIONS.map((m) => (
                     <option key={m} value={m}>

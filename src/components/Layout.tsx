@@ -335,7 +335,7 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                 style={{ flex: 1 }}
                 onClick={() => navigateTo('settings')}
               >
-                <UserCheck size={16} />
+                {currentUser?.avatar_url ? <img src={currentUser.avatar_url} alt={currentUser.full_name} style={{ width: 20, height: 20, borderRadius: '50%', objectFit: 'cover' }} /> : <UserCheck size={16} />}
                 {currentUser?.full_name || 'Operador'}
               </button>
             </div>

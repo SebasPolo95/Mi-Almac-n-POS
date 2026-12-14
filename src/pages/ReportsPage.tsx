@@ -1,3 +1,4 @@
+import { triggerPrint } from '../utils/printHelper';
 import React, { useEffect, useMemo, useState } from 'react';
 import { Download, Printer, RefreshCw, ShieldAlert } from 'lucide-react';
 import { useApp } from '../context/AppContext';
@@ -386,7 +387,7 @@ export const ReportsPage: React.FC = () => {
             <button className="btn btn-outline" onClick={handleExportCSV}>
               <Download size={16} /> Exportar CSV
             </button>
-            <button className="btn btn-primary" onClick={() => window.print()}>
+            <button className="btn btn-primary" onClick={() => triggerPrint()}>
               <Printer size={16} /> Imprimir / PDF
             </button>
           </div>

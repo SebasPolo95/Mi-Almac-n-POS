@@ -5,12 +5,12 @@ import {
   generateUUID,
   getDeviceId,
 } from './.tmp_p5_format.mjs';
-import { calculateWeightedAverageCost, computeSaleTotals, validateAndComputePayments } from './.tmp_p5_calc.mjs';
+import { calculateWeightedAverageCost, computeCashSessionSummary, computeSaleTotals, validateAndComputePayments } from './.tmp_p5_calc.mjs';
 import { idbGet, idbGetAll, idbPut } from './.tmp_p5_idb.mjs';
 
 const DEFAULT_SETTINGS = {
   id: 'default',
-  store_name: 'MI ALMACÉN',
+  store_name: 'GAEVO POS',
   address: '',
   phone: '',
   cuit_internal: '',
@@ -37,14 +37,63 @@ export async function getStoreSettings() {
 }
 
 export async function saveStoreSettings(settings, userName) {
+  const cleanName = String(settings.store_name ?? '').trim();
+  if (!cleanName) {
+    throw new Error('El nombre comercial es obligatorio.');
+  }
+  const cleanCuit = String(settings.cuit_internal ?? '').trim();
+  if (cleanCuit && !/^\d{2}-\d{8}-\d$/.test(cleanCuit)) {
+    throw new Error('El CUIT debe respetar el formato argentino XX-XXXXXXXX-X.');
+  }
+
+  const existing = await idbGet('settings', 'default');
+  const preservedVersion =
+    typeof settings.version === 'number'
+      ? settings.version
+      : typeof existing?.version === 'number'
+      ? existing.version
+      : undefined;
+
   const updated = {
     ...settings,
     id: 'default',
+    store_name: cleanName,
+    address: String(settings.address ?? '').trim(),
+    phone: String(settings.phone ?? '').trim(),
+    cuit_internal: cleanCuit,
+    ticket_footer: String(settings.ticket_footer ?? '').trim(),
+    ...(typeof preservedVersion === 'number' ? { version: preservedVersion } : {}),
     updated_at: new Date().toISOString(),
   };
   await idbPut('settings', updated);
-  await enqueueSync('store_settings', updated);
-  await addAuditLog('ACTUALIZAR_CONFIGURACION', 'settings', 'default', { store_name: updated.store_name }, userName);
+
+  // Evitar múltiples ítems store_settings apilados offline con la misma versión base
+  const queue = await idbGetAll('sync_queue');
+  const pendingSettings = queue.find((q) => q.entity_type === 'store_settings' && q.status !== 'conflict');
+  if (pendingSettings) {
+    await idbPut('sync_queue', {
+      ...pendingSettings,
+      payload: updated,
+      status: 'pending',
+      attempts: 0,
+      last_error: undefined,
+      updated_at: updated.updated_at,
+    });
+  } else {
+    await enqueueSync('store_settings', updated);
+  }
+
+  await addAuditLog(
+    'ACTUALIZAR_CONFIGURACION',
+    'settings',
+    'default',
+    {
+      store_name: updated.store_name,
+      phone: updated.phone,
+      cuit_internal: updated.cuit_internal,
+    },
+    userName
+  );
   return updated;
 }
 
@@ -83,6 +132,31 @@ export async function addAuditLog(action, entityType, entityId, details, userNam
   return log;
 }
 
+export async function coalescePendingEntityUpsert(entityType, entityId, payload) {
+  const queue = await idbGetAll('sync_queue');
+  const existing = queue.find((q) => {
+    if (q.entity_type !== entityType) return false;
+    if (q.status === 'conflict' || q.status === 'synced' || q.error_kind === 'permanent') return false;
+    const rawPayload = q.payload && typeof q.payload === 'object' ? Object(q.payload) : null;
+    return rawPayload ? rawPayload.id === entityId : false;
+  });
+  if (existing) {
+    await idbPut('sync_queue', {
+      ...existing,
+      payload,
+      status: 'pending',
+      attempts: 0,
+      last_error: undefined,
+      error_kind: undefined,
+      http_status: undefined,
+      next_retry_at: undefined,
+      updated_at: new Date().toISOString(),
+    });
+    return;
+  }
+  await enqueueSync(entityType, payload);
+}
+
 export async function upsertProduct(input, userName) {
   const now = new Date().toISOString();
   const existing = await idbGet('products', input.id);
@@ -99,7 +173,7 @@ export async function upsertProduct(input, userName) {
   };
 
   await idbPut('products', product);
-  await enqueueSync('product_upsert', product);
+  await coalescePendingEntityUpsert('product_upsert', product.id, product);
 
   if (existing && (existing.sale_price !== product.sale_price || existing.cost_price !== product.cost_price)) {
     await addAuditLog(
@@ -133,7 +207,7 @@ export async function toggleProductActive(productId, active, userName) {
   if (!existing) throw new Error('Producto no encontrado.');
   const updated = { ...existing, active, updated_at: new Date().toISOString() };
   await idbPut('products', updated);
-  await enqueueSync('product_upsert', updated);
+  await coalescePendingEntityUpsert('product_upsert', updated.id, updated);
   await addAuditLog(
     active ? 'REACTIVAR_PRODUCTO' : 'DESACTIVAR_PRODUCTO',
     'product',
@@ -149,7 +223,7 @@ export async function toggleProductFavorite(productId, isFavorite) {
   if (!existing) throw new Error('Producto no encontrado.');
   const updated = { ...existing, is_favorite: isFavorite, updated_at: new Date().toISOString() };
   await idbPut('products', updated);
-  await enqueueSync('product_upsert', updated);
+  await coalescePendingEntityUpsert('product_upsert', updated.id, updated);
   return updated;
 }
 
@@ -650,6 +724,9 @@ export async function registerPartialReturn(params) {
     const creditRefundAmount = Math.min(totalRefund, remainingCreditDebt);
     const cashRefundAmount = Number((totalRefund - creditRefundAmount).toFixed(2));
 
+    const allCashSessionsForReturn = await idbGetAll('cash_sessions');
+    const openSessionForReturn = allCashSessionsForReturn.find((s) => s.status === 'open') || null;
+
     const saleReturn = {
       id: generateUUID(),
       client_tx_id: clientTxId,
@@ -659,6 +736,7 @@ export async function registerPartialReturn(params) {
       total_refund: totalRefund,
       credit_refund_amount: creditRefundAmount,
       cash_refund_amount: cashRefundAmount,
+      cash_session_id: openSessionForReturn ? openSessionForReturn.id : null,
       reason: params.reason.trim(),
       user_name: params.userName,
       device_id: getDeviceId(),
@@ -840,57 +918,21 @@ export async function closeCashSession(params) {
       throw new Error('La sesión de caja no está abierta.');
     }
 
-    const [allSales, allCashMovs] = await Promise.all([
+    const [allSales, allReturns, allCashMovs] = await Promise.all([
       idbGetAll('sales'),
+      idbGetAll('sale_returns'),
       idbGetAll('cash_movements'),
     ]);
 
-    const paymentsByMethod = {
-      efectivo: 0,
-      transferencia: 0,
-      mercadopago: 0,
-      debito: 0,
-      credito: 0,
-      cuenta_corriente: 0,
-    };
-    let salesCount = 0;
-    let salesTotal = 0;
-    for (const s of allSales) {
-      if (s.status !== 'completed' || s.cash_session_id !== session.id) continue;
-      salesCount++;
-      salesTotal = Number((salesTotal + s.total).toFixed(2));
-      for (const p of s.payments) {
-        if (p.method === 'efectivo') {
-          paymentsByMethod.efectivo = Number(
-            (paymentsByMethod.efectivo + Math.max(0, p.amount - s.change_given)).toFixed(2)
-          );
-        } else {
-          paymentsByMethod[p.method] = Number((paymentsByMethod[p.method] + p.amount).toFixed(2));
-        }
-      }
-    }
-
-    let manualIncome = 0;
-    let manualExpense = 0;
-    let manualWithdrawal = 0;
-    for (const m of allCashMovs) {
-      if (m.session_id !== session.id) continue;
-      if (m.type === 'income') manualIncome = Number((manualIncome + m.amount).toFixed(2));
-      else if (m.type === 'expense') manualExpense = Number((manualExpense + m.amount).toFixed(2));
-      else if (m.type === 'withdrawal') manualWithdrawal = Number((manualWithdrawal + m.amount).toFixed(2));
-    }
-
-    const electronicTotal = Number(
-      (
-        paymentsByMethod.transferencia +
-        paymentsByMethod.mercadopago +
-        paymentsByMethod.debito +
-        paymentsByMethod.credito
-      ).toFixed(2)
-    );
+    const summary = computeCashSessionSummary({
+      session,
+      sales: allSales,
+      saleReturns: allReturns,
+      cashMovements: allCashMovs,
+    });
 
     const closedAt = new Date().toISOString();
-    const expectedCash = Number(params.expectedCash.toFixed(2));
+    const expectedCash = summary.expectedCash;
     const countedCash = Number(params.countedCash.toFixed(2));
     const difference = Number((countedCash - expectedCash).toFixed(2));
     const finalNotes = params.notes || session.notes || '';
@@ -904,14 +946,16 @@ export async function closeCashSession(params) {
       closed_by: params.userName,
       closed_at: closedAt,
       opening_amount: session.opening_amount,
-      sales_count: salesCount,
-      sales_total: salesTotal,
-      cash_sales_net: paymentsByMethod.efectivo,
-      electronic_total: electronicTotal,
-      payments_by_method: paymentsByMethod,
-      manual_income_total: manualIncome,
-      manual_expense_total: manualExpense,
-      manual_withdrawal_total: manualWithdrawal,
+      sales_count: summary.salesCount,
+      sales_total: summary.salesTotal,
+      cash_sales_gross: summary.cashSalesGross,
+      cash_returns_total: summary.cashReturnsTotal,
+      cash_sales_net: summary.cashSalesNet,
+      electronic_total: summary.electronicTotal,
+      payments_by_method: summary.paymentsByMethod,
+      manual_income_total: summary.manualIncome,
+      manual_expense_total: summary.manualExpense,
+      manual_withdrawal_total: summary.manualWithdrawal,
       expected_cash: expectedCash,
       counted_cash: countedCash,
       difference,
@@ -969,7 +1013,7 @@ export async function upsertSupplier(input, userName) {
     updated_at: now,
   };
   await idbPut('suppliers', supplier);
-  await enqueueSync('supplier_upsert', supplier);
+  await coalescePendingEntityUpsert('supplier_upsert', supplier.id, supplier);
   await addAuditLog(
     existing ? 'MODIFICAR_PROVEEDOR' : 'ALTA_PROVEEDOR',
     'supplier',
@@ -1254,7 +1298,7 @@ export async function upsertCustomer(input, userName) {
     updated_at: now,
   };
   await idbPut('customers', customer);
-  await enqueueSync('customer_upsert', customer);
+  await coalescePendingEntityUpsert('customer_upsert', customer.id, customer);
 
   if (existing && existing.credit_limit !== customer.credit_limit) {
     await addAuditLog(

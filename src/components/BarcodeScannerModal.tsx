@@ -10,6 +10,7 @@ interface BarcodeScannerModalProps {
 export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({ onDetected, onClose }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [error, setError] = useState<string>('');
+  const [retryCount, setRetryCount] = useState(0);
   const [manualCode, setManualCode] = useState('');
 
   useEffect(() => {
@@ -63,7 +64,7 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({ onDete
         }
       }
     };
-  }, [onDetected]);
+  }, [onDetected, retryCount]);
 
   const handleManualSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -89,8 +90,7 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({ onDete
           playsInline
           autoPlay
           muted
-          style={{
-            width: '100%',
+          style={{ display: error ? 'none' : 'block', width: '100%',
             height: 240,
             objectFit: 'cover',
             borderRadius: 10,
@@ -100,10 +100,11 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({ onDete
         />
 
         {error && (
-          <div className="badge badge-warning" style={{ display: 'block', borderRadius: 8, padding: 10, marginBottom: 12 }}>
-            {error}
-          </div>
-        )}
+            <div style={{ padding: 16, textAlign: 'center', color: 'var(--danger)' }}>
+              <p style={{ marginBottom: 12 }}>{error}</p>
+              <button type="button" className="btn btn-primary" onClick={() => { setError(''); setRetryCount((c: number) => c + 1); }}>Permitir / Reintentar cámara</button>
+            </div>
+          )}
 
         <form onSubmit={handleManualSubmit} style={{ display: 'flex', gap: 8 }}>
           <input

@@ -3,6 +3,7 @@ export type UserRole = 'admin' | 'encargado' | 'cajero' | 'repositor' | 'auditor
 export interface UserProfile {
   id: string;
   full_name: string;
+  avatar_url?: string;
   email: string;
   role: UserRole;
   has_pin?: boolean;

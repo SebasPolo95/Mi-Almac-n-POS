@@ -1,3 +1,4 @@
+import { triggerPrint } from '../utils/printHelper';
 import React from 'react';
 import { Printer, FileDown, X, Copy } from 'lucide-react';
 import { CashSession, PAYMENT_METHOD_LABELS, PaymentMethod, StoreSettings } from '../types';
@@ -34,7 +35,7 @@ export const CashCloseModal: React.FC<CashCloseModalProps> = ({ session, setting
   const notes = snap?.notes ?? session.notes;
 
   const handlePrint = () => {
-    window.print();
+    triggerPrint();
   };
 
   const handleCopy = async () => {
@@ -176,7 +177,7 @@ export const CashCloseModal: React.FC<CashCloseModalProps> = ({ session, setting
                 color: difference === 0 ? '#059669' : '#dc2626',
               }}
             >
-              <span>DIFERENCIA:</span>
+              <span>{difference < 0 ? 'DIFERENCIA (FALTANTE):' : difference > 0 ? 'DIFERENCIA (SOBRANTE):' : 'CAJA CUADRADA:'}</span>
               <span>{formatARS(difference)}</span>
             </div>
           </div>
