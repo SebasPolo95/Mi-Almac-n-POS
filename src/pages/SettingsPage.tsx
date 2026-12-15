@@ -1,3 +1,4 @@
+import { LicenseStatusCard } from '../components/LicenseStatusCard';
 import React, { useEffect, useRef, useState } from 'react';
 import { Shield, Users, RefreshCw, Store, Database, LogIn, LogOut, Edit2, KeyRound } from 'lucide-react';
 import { useApp } from '../context/AppContext';
@@ -294,6 +295,7 @@ export const SettingsPage: React.FC = () => {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      <LicenseStatusCard />
       {/* Login Interno y Datos Personales de Operadores */}
       <div className="card">
         <h3 style={{ marginTop: 0, display: 'flex', alignItems: 'center', gap: 8 }}>
