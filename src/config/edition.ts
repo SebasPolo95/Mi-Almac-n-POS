@@ -11,3 +11,5 @@ export function isAiEditionActive(): boolean {
 export const IS_AI_EDITION = isAiEditionActive();
 export const APP_BRAND_NAME = IS_AI_EDITION ? 'GAEVO POS AI' : 'GAEVO POS';
 export const GEMINI_API_KEY = import.meta.env.VITE_GEMINI_API_KEY || '';
+
+export const getAppBrandName = () => isAiEditionActive() ? 'GAEVO POS AI' : 'GAEVO POS';

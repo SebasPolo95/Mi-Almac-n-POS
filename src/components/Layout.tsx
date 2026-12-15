@@ -1,5 +1,5 @@
 import { GaevoBrandLogo } from './GaevoBrandLogo';
-import { APP_BRAND_NAME } from '../config/edition';
+import { getAppBrandName } from '../config/edition';
 import React, { useEffect, useState } from 'react';
 import {
   LayoutDashboard,
@@ -103,7 +103,7 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
       (q.status as string) === 'error'
   ).length;
   const conflictCount = syncQueue.filter((q) => q.status === 'conflict').length;
-  const activeTitle = NAV_ITEMS.find((n) => n.id === page)?.label || '{APP_BRAND_NAME}';
+  const activeTitle = NAV_ITEMS.find((n) => n.id === page)?.label || '{getAppBrandName()}';
 
   const primaryMobileItems = visibleNavItems.slice(0, 4);
   const primaryMobileIds = new Set(primaryMobileItems.map((i) => i.id));
@@ -171,7 +171,7 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
           <div style={{ minWidth: 0 }}>
             <h2 className="topbar-title">{activeTitle}</h2>
             <div className="topbar-subtitle">
-              {settings?.store_name || '{APP_BRAND_NAME} — Tu comercio, más simple'}
+              {settings?.store_name || '{getAppBrandName()} — Tu comercio, más simple'}
             </div>
           </div>
           <div className="topbar-status">
@@ -288,9 +288,9 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
           <div className="mobile-drawer" onClick={(e) => e.stopPropagation()}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                <img src={`${import.meta.env.BASE_URL}brand/gaevo-icono-app.png`} alt="{APP_BRAND_NAME}" style={{ width: 32, height: 32, borderRadius: 8, flexShrink: 0 }} />
+                <img src={`${import.meta.env.BASE_URL}brand/gaevo-icono-app.png`} alt="{getAppBrandName()}" style={{ width: 32, height: 32, borderRadius: 8, flexShrink: 0 }} />
                 <div>
-                  <div style={{ fontWeight: 800, fontSize: '0.95rem' }}>{APP_BRAND_NAME}</div>
+                  <div style={{ fontWeight: 800, fontSize: '0.95rem' }}>{getAppBrandName()}</div>
                   <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>Tu comercio, más simple</div>
                 </div>
               </div>
