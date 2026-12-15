@@ -739,6 +739,4 @@ tbody tr:hover {
 /* gaevo-print-badge-fix */
 .badge { white-space: nowrap; }
 @media print {
-  html, body, #root, .app-shell, .modal-backdrop { background: #ffffff !important; color: #000000 !important; }
-  #printable-ticket { position: fixed !important; left: 50% !important; top: 8mm !important; transform: translateX(-50%) !important; margin: 0 auto !important; background: #ffffff !important; color: #000000 !important; box-shadow: none !important; }
 }

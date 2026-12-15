@@ -1,3 +1,4 @@
+import { AiAssistantCard } from '../components/AiAssistantCard';
 import React, { useMemo, useState } from 'react';
 import { LockOpen, Lock, PlusCircle, MinusCircle, Printer } from 'lucide-react';
 import { useApp } from '../context/AppContext';
@@ -146,6 +147,7 @@ export const CashPage: React.FC = () => {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      <AiAssistantCard role="analista_caja" />
       {!currentSession ? (
         <form className="card" onSubmit={handleOpenCash} style={{ maxWidth: 480, display: 'flex', flexDirection: 'column', gap: 12 }}>
           <h3 style={{ margin: 0, display: 'flex', alignItems: 'center', gap: 8 }}>

@@ -36,9 +36,23 @@ export interface ComputeOperationalAlertsInput {
   nowIso?: string;
 }
 
+const toArgentinaDateYmd = (isoOrDate = '') => {
+  if (/^\d{4}-\d{2}-\d{2}$/.test(isoOrDate.trim())) {
+    return isoOrDate.trim();
+  }
+  const d = new Date(isoOrDate);
+  if (Number.isNaN(d.getTime())) return String(isoOrDate).slice(0, 10);
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Argentina/Cordoba',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(d);
+}
+
 export function computeOperationalAlerts(input: ComputeOperationalAlertsInput): OperationalAlert[] {
   const alerts: OperationalAlert[] = [];
-  const todayStr = (input.nowIso || new Date().toISOString()).slice(0, 10);
+  const todayStr = toArgentinaDateYmd(input.nowIso || new Date().toISOString());
 
   const activeProducts = input.products.filter((p) => p.active);
   const outOfStock = activeProducts.filter((p) => p.stock <= 0);
@@ -115,7 +129,7 @@ export function computeOperationalAlerts(input: ComputeOperationalAlertsInput): 
           customersWithDebt.has(m.customer_id) &&
           m.type === 'charge' &&
           typeof m.due_date === 'string' &&
-          m.due_date.slice(0, 10) < todayStr
+          toArgentinaDateYmd(m.due_date) < todayStr
       )
       .map((m) => m.customer_id)
   );
@@ -142,7 +156,7 @@ export function computeOperationalAlerts(input: ComputeOperationalAlertsInput): 
           suppliersWithDebt.has(m.supplier_id) &&
           m.type === 'charge' &&
           typeof m.due_date === 'string' &&
-          m.due_date.slice(0, 10) < todayStr
+          toArgentinaDateYmd(m.due_date) < todayStr
       )
       .map((m) => m.supplier_id)
   );
@@ -160,7 +174,7 @@ export function computeOperationalAlerts(input: ComputeOperationalAlertsInput): 
   }
 
   const staleOpenSessions = input.cashSessions.filter(
-    (s) => s.status === 'open' && typeof s.opened_at === 'string' && s.opened_at.slice(0, 10) < todayStr
+    (s) => s.status === 'open' && typeof s.opened_at === 'string' && toArgentinaDateYmd(s.opened_at) < todayStr
   );
 
   if (staleOpenSessions.length > 0) {

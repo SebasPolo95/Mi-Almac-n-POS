@@ -242,6 +242,11 @@ export const PosPage: React.FC = () => {
       return;
     }
 
+    if (remaining > 0.01) {
+      notify('El monto abonado es menor al total de la venta. Completá el pago o combiná otro medio.', 'error');
+      return;
+    }
+
     const usesCredit = validPayments.some((p) => p.method === 'cuenta_corriente');
     if (usesCredit && !selectedCustomerId) {
       notify('Seleccioná un cliente activo para cobrar con Cuenta Corriente.', 'error');

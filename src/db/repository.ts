@@ -46,6 +46,13 @@ const DEFAULT_SETTINGS: StoreSettings = {
 };
 
 let saleInFlight = false;
+let stockOpQueue = Promise.resolve(JSON.parse('null'));
+// @ts-expect-error compatibilidad con transpiler regex de tests legacy
+function withStockLock(fn) {
+  const run = stockOpQueue.then(fn, fn);
+  stockOpQueue = run.catch(() => {});
+  return run;
+}
 let cashOpenInFlight = false;
 const cashCloseInFlight = new Set<string>();
 const partialReturnInFlight = new Set<string>();
@@ -214,7 +221,7 @@ export async function upsertProduct(
     ...input,
     margin_percent: grossMargin,
     markup_percent: markup,
-    version: existing ? (existing.version || 1) : 1,
+    version: existing ? (existing.version || 1) + 1 : 1,
     created_at: existing?.created_at || input.created_at || now,
     updated_at: now,
   };
@@ -291,6 +298,17 @@ export async function registerInventoryMovement(params: {
   supplier?: string;
   authorizedNegative?: boolean;
 }): Promise<{ product: Product; movement: InventoryMovement }> {
+  return withStockLock(async () => {
+
+  if (!Number.isFinite(params.quantityDelta) || params.quantityDelta === 0) {
+    throw new Error('La cantidad del movimiento debe ser un número finito distinto de cero.');
+  }
+  if ((params.type === 'entry' || params.type === 'purchase') && params.quantityDelta < 0) {
+    throw new Error('Una entrada de inventario debe tener cantidad positiva.');
+  }
+  if ((params.type === 'exit' || params.type === 'sale') && params.quantityDelta > 0) {
+    throw new Error('Una salida de inventario debe tener cantidad negativa.');
+  }
   if ((params.type === 'adjustment' || params.type === 'exit') && !params.reason.trim()) {
     throw new Error('Debe indicar un motivo obligatorio para ajustes o salidas de inventario.');
   }
@@ -358,6 +376,8 @@ export async function registerInventoryMovement(params: {
   }
 
   return { product: updatedProduct, movement };
+  });
+
 }
 
 export async function completeSale(params: {
@@ -377,27 +397,43 @@ export async function completeSale(params: {
   }
   saleInFlight = true;
   try {
+    return await withStockLock(async () => {
 
   const settings = await getStoreSettings();
   const allowNeg = settings.allow_negative_stock || Boolean(params.allowNegativeOverride);
 
-  const productsToUpdate: { product: Product; prevStock: number; newStock: number; qty: number }[] = [];
-  for (const item of params.items) {
-    const product = await idbGet<Product>('products', item.product_id);
-    if (!product) throw new Error(`Producto no encontrado: ${item.product_name}`);
-    const newStock = Number((product.stock - item.quantity).toFixed(3));
-    if (newStock < 0 && !allowNeg) {
-      throw new Error(
-        `Stock insuficiente para "${product.name}" (disponible: ${product.stock}, solicitado: ${item.quantity}).`
-      );
+  const qtyByProduct: Record<string, { qty: number; name: string }> = {};
+    for (const item of params.items) {
+      if (!Number.isFinite(item.quantity) || item.quantity <= 0) {
+        throw new Error(`La cantidad de "${item.product_name}" debe ser mayor a cero.`);
+      }
+      const lineGross = (Number(item.unit_price) || 0) * item.quantity;
+      if (!Number.isFinite(item.discount) || item.discount < 0 || item.discount > lineGross + 0.01) {
+        throw new Error(`Descuento inválido en "${item.product_name}".`);
+      }
+      const prevEntry = qtyByProduct[item.product_id];
+      qtyByProduct[item.product_id] = {
+        qty: Number(((prevEntry?.qty || 0) + item.quantity).toFixed(3)),
+        name: item.product_name,
+      };
     }
-    productsToUpdate.push({
-      product,
-      prevStock: product.stock,
-      newStock,
-      qty: item.quantity,
-    });
-  }
+    const productsToUpdate: { product: Product; prevStock: number; newStock: number; qty: number }[] = [];
+    for (const [productId, info] of Object.entries(qtyByProduct)) {
+      const product = await idbGet<Product>('products', productId);
+      if (!product) throw new Error(`Producto no encontrado: ${info.name}`);
+      const newStock = Number((product.stock - info.qty).toFixed(3));
+      if (newStock < 0 && !allowNeg) {
+        throw new Error(
+          `Stock insuficiente para "${product.name}". Disponible: ${product.stock}, solicitado: ${info.qty}.`
+        );
+      }
+      productsToUpdate.push({
+        product,
+        prevStock: product.stock,
+        newStock,
+        qty: info.qty,
+      });
+    }
 
   const { subtotal, totalDiscount, total, totalCost } = computeSaleTotals(
     params.items,
@@ -523,10 +559,12 @@ export async function completeSale(params: {
     clientTxId
   );
 
-  return sale;
+    return sale;
+    });
   } finally {
     saleInFlight = false;
   }
+
 }
 
 export async function voidOrReturnSale(
@@ -742,7 +780,18 @@ export async function registerPartialReturn(params: {
       throw new Error('No se puede devolver una venta anulada.');
     }
 
+    const allExistingReturns = await idbGetAll<SaleReturn>('sale_returns');
     const returnedMap = await getReturnedQuantitiesBySaleItem(sale.id);
+    const alreadyRefundedByItem: Record<string, number> = {};
+    let alreadyTotalRefunded = 0;
+    for (const r of allExistingReturns) {
+      if (r.sale_id !== sale.id) continue;
+      alreadyTotalRefunded = Number((alreadyTotalRefunded + (r.total_refund || 0)).toFixed(2));
+      for (const it of r.items || []) {
+        const key = it.sale_item_id || it.product_id;
+        alreadyRefundedByItem[key] = Number(((alreadyRefundedByItem[key] || 0) + (it.refund_amount || 0)).toFixed(2));
+      }
+    }
     const grossSubtotal = sale.items.reduce(
       (acc, it) => acc + Math.max(0, it.quantity * it.unit_price - (it.discount || 0)),
       0
@@ -778,7 +827,15 @@ export async function registerPartialReturn(params: {
       const itemNetLine = Math.max(0, soldQty * soldItem.unit_price - itemDisc);
       const itemGlobalShare = grossSubtotal > 0 ? (itemNetLine / grossSubtotal) * globalDiscount : 0;
       const effectiveLineNet = Math.max(0, itemNetLine - itemGlobalShare);
-      const refundAmount = Number(((effectiveLineNet / soldQty) * qty).toFixed(2));
+      const rawRefundAmount = Number(((effectiveLineNet / soldQty) * qty).toFixed(2));
+      const alreadyItemRefunded = alreadyRefundedByItem[saleItemId] || 0;
+      const remainingItemNet = Math.max(0, Number((effectiveLineNet - alreadyItemRefunded).toFixed(2)));
+      const isLastUnitOfItem = Math.abs(available - qty) <= 0.0001;
+      const remainingSaleTotal = Math.max(0, Number((sale.total - alreadyTotalRefunded - totalRefund).toFixed(2)));
+      const refundAmount = Math.min(
+        isLastUnitOfItem ? remainingItemNet : Math.min(rawRefundAmount, remainingItemNet),
+        remainingSaleTotal
+      );
       totalRefund = Number((totalRefund + refundAmount).toFixed(2));
 
       returnItems.push({
@@ -794,7 +851,6 @@ export async function registerPartialReturn(params: {
       });
     }
 
-    const allExistingReturns = await idbGetAll<SaleReturn>('sale_returns');
     const ccPaidOnSale = sale.payments
       .filter((p) => p.method === 'cuenta_corriente')
       .reduce((acc, p) => acc + p.amount, 0);
@@ -803,7 +859,24 @@ export async function registerPartialReturn(params: {
       .reduce((acc, r) => acc + (r.credit_refund_amount || 0), 0);
     const remainingCreditDebt = Math.max(0, Number((ccPaidOnSale - alreadyCreditedToAccount).toFixed(2)));
     const creditRefundAmount = Math.min(totalRefund, remainingCreditDebt);
-    const cashRefundAmount = Number((totalRefund - creditRefundAmount).toFixed(2));
+    const cashPaidOnSale = Math.max(
+      0,
+      Number(
+        (
+          sale.payments
+            .filter((p) => p.method === 'efectivo')
+            .reduce((acc, p) => acc + p.amount, 0) - (sale.change_given || 0)
+        ).toFixed(2)
+      )
+    );
+    const alreadyCashRefunded = allExistingReturns
+      .filter((r) => r.sale_id === sale.id)
+      .reduce((acc, r) => acc + (r.cash_refund_amount || 0), 0);
+    const remainingCashPaid = Math.max(0, Number((cashPaidOnSale - alreadyCashRefunded).toFixed(2)));
+    const cashRefundAmount = Math.min(
+      Number((totalRefund - creditRefundAmount).toFixed(2)),
+      remainingCashPaid
+    );
 
     const allCashSessionsForReturn = await idbGetAll<CashSession>('cash_sessions');
     const openSessionForReturn = allCashSessionsForReturn.find((s) => s.status === 'open') || null;
@@ -923,6 +996,9 @@ export async function openCashSession(
   userName: string,
   notes = ''
 ): Promise<CashSession> {
+  if (!Number.isFinite(openingAmount) || openingAmount < 0) {
+    throw new Error('El monto de apertura debe ser mayor o igual a cero.');
+  }
   if (cashOpenInFlight) {
     throw new Error('La apertura de caja ya está en proceso.');
   }
@@ -969,7 +1045,11 @@ export async function addCashMovement(params: {
   reason: string;
   userName: string;
 }): Promise<CashMovement> {
-  if (params.amount <= 0) throw new Error('El monto debe ser mayor a cero.');
+  if (!Number.isFinite(params.amount) || params.amount <= 0) throw new Error('El monto debe ser mayor a cero.');
+  const openSessionTarget = await idbGet<CashSession>('cash_sessions', params.sessionId);
+  if (!openSessionTarget || openSessionTarget.status !== 'open') {
+    throw new Error('Solo se pueden registrar movimientos sobre una sesión de caja abierta.');
+  }
   if (!params.reason.trim()) throw new Error('Debe indicar el motivo del movimiento.');
 
   const clientTxId = generateUUID();
@@ -1005,6 +1085,9 @@ export async function closeCashSession(params: {
   userName: string;
   notes?: string;
 }): Promise<CashSession> {
+  if (!Number.isFinite(params.countedCash) || params.countedCash < 0) {
+    throw new Error('El efectivo contado debe ser un número válido mayor o igual a cero.');
+  }
   if (cashCloseInFlight.has(params.sessionId)) {
     throw new Error('El cierre de esta caja ya está en proceso.');
   }
@@ -1134,9 +1217,12 @@ export async function registerPurchase(params: {
   notes?: string;
   userName: string;
 }): Promise<Purchase> {
+  return withStockLock(async () => {
+
   if (purchaseInFlight) {
     throw new Error('Hay una compra en proceso. Esperá un instante.');
   }
+  const cleanInvoiceNumber = (params.invoiceNumber || '').trim();
   if (!params.supplierId) throw new Error('Debe seleccionar un proveedor.');
   if (params.items.length === 0) throw new Error('Agregá al menos un producto a la compra.');
 
@@ -1198,7 +1284,7 @@ export async function registerPurchase(params: {
         new_stock: newStock,
         unit_cost: unitCost,
         supplier: supplier.name,
-        reason: `Compra ${params.invoiceNumber || ''} - ${supplier.name}`.trim(),
+        reason: `Compra ${cleanInvoiceNumber} - ${supplier.name}`.trim(),
         user_name: params.userName,
         authorized_negative: false,
         synced: false,
@@ -1213,7 +1299,7 @@ export async function registerPurchase(params: {
       client_tx_id: clientTxId,
       supplier_id: supplier.id,
       supplier_name: supplier.name,
-      invoice_number: params.invoiceNumber.trim(),
+      invoice_number: cleanInvoiceNumber,
       items: purchaseItems,
       total,
       initial_payment: safeInitialPay,
@@ -1312,6 +1398,8 @@ export async function registerPurchase(params: {
   } finally {
     purchaseInFlight = false;
   }
+  });
+
 }
 
 export async function registerSupplierPayment(params: {

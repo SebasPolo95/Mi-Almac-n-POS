@@ -1,3 +1,4 @@
+import { AiAssistantCard } from '../components/AiAssistantCard';
 import React, { useMemo, useState } from 'react';
 import { ArrowDownCircle, ArrowUpCircle, SlidersHorizontal, AlertTriangle } from 'lucide-react';
 import { useApp } from '../context/AppContext';
@@ -101,6 +102,7 @@ export const InventoryPage: React.FC = () => {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      <AiAssistantCard role="repositor" />
       {lowStock.length > 0 && (
         <div className="alert alert-warning" style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 6 }}>
           <strong style={{ display: 'flex', alignItems: 'center', gap: 8 }}>

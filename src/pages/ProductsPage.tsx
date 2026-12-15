@@ -88,6 +88,11 @@ export const ProductsPage: React.FC = () => {
       notify('El nombre del producto es obligatorio.', 'error');
       return;
     }
+    const parsedStock = Number(editing.stock.replace(',', '.')) || 0;
+    if (parsedStock < 0) {
+      notify('El stock actual no puede ser negativo.', 'error');
+      return;
+    }
 
     try {
       await upsertProduct(

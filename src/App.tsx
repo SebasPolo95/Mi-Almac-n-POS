@@ -1,3 +1,5 @@
+import { LicenseGate } from './components/LicenseGate';
+import { GaevoBrandLogo } from './components/GaevoBrandLogo';
 import React, { Suspense, lazy } from 'react';
 import { AppProvider, useApp } from './context/AppContext';
 import { Layout } from './components/Layout';
@@ -46,7 +48,7 @@ const MainRouter: React.FC = () => {
   }
 
   return (
-    <Layout>
+    <LicenseGate><Layout>
       {page === 'dashboard' && <DashboardPage />}
       {page === 'pos' && <PosPage />}
       {page === 'products' && <ProductsPage />}
@@ -76,7 +78,7 @@ const MainRouter: React.FC = () => {
         )
       )}
       {page === 'settings' && <SettingsPage />}
-    </Layout>
+    </Layout></LicenseGate>
   );
 };
 

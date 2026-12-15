@@ -223,17 +223,21 @@ export function computeCashSessionSummary(params: ComputeCashSessionSummaryParam
   const salesById = new Map();
   for (const s of sales) {
     salesById.set(s.id, s);
-    if ((s.status !== 'completed' && s.status !== 'returned') || s.cash_session_id !== session.id) continue;
+    if ((s.status !== 'completed' && s.status !== 'returned' && s.status !== 'voided') || s.cash_session_id !== session.id) continue;
     salesCount++;
     salesTotal = Number((salesTotal + (Number(s.total) || 0)).toFixed(2));
+    let cashPaidInSale = 0;
     for (const p of s.payments || []) {
       if (p.method === 'efectivo') {
-        paymentsByMethod.efectivo = Number(
-          (paymentsByMethod.efectivo + Math.max(0, (Number(p.amount) || 0) - (Number(s.change_given) || 0))).toFixed(2)
-        );
+        cashPaidInSale = Number((cashPaidInSale + (Number(p.amount) || 0)).toFixed(2));
       } else {
         paymentsByMethod[p.method] = Number((paymentsByMethod[p.method] + (Number(p.amount) || 0)).toFixed(2));
       }
+    }
+    if (cashPaidInSale > 0) {
+      paymentsByMethod.efectivo = Number(
+        (paymentsByMethod.efectivo + Math.max(0, cashPaidInSale - (Number(s.change_given) || 0))).toFixed(2)
+      );
     }
   }
 

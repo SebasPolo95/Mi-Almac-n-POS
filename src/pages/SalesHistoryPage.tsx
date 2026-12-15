@@ -82,6 +82,10 @@ export const SalesHistoryPage: React.FC = () => {
 
   const handleConfirmVoid = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!openCashSession) {
+      notify('Abrí la caja antes de anular una venta.', 'error');
+      return;
+    }
     if (!voidTarget || submitting) return;
     setSubmitting(true);
     try {
@@ -237,7 +241,8 @@ export const SalesHistoryPage: React.FC = () => {
                                     setReason('');
                                     setVoidTarget(s);
                                   }}
-                                  title="Anular Venta"
+                                  disabled={!openCashSession}
+                                  title={openCashSession ? "Anular Venta" : "Abrí la caja para anular"}
                                 >
                                   <Ban size={15} />
                                 </button>
