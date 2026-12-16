@@ -27,6 +27,8 @@ jobs:
           node-version: '20'
 
       - name: Instalar dependencias y compilar
+      env:
+        VITE_LICENSE_URL: ${{ secrets.VITE_LICENSE_URL }}
         run: |
           npm install
           npm run build
