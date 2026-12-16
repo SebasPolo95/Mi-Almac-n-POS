@@ -24,8 +24,8 @@ jobs:
           java-version: '17'
 
       - name: Instalar dependencias y compilar web
-      env:
-        VITE_LICENSE_URL: ${{ secrets.VITE_LICENSE_URL }}
+        env:
+          VITE_LICENSE_URL: ${{ secrets.VITE_LICENSE_URL }}
         run: |
           npm install
           npm run build
