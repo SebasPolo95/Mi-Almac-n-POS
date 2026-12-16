@@ -16,6 +16,7 @@ concurrency:
 
 jobs:
   build:
+    name: Publicar GAEVO POS Web
     runs-on: ubuntu-latest
     steps:
       - name: Descargar código
