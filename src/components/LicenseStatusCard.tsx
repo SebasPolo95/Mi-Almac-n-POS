@@ -1,10 +1,12 @@
 import React, { useState } from 'react';
 import { KeyRound, RefreshCw, LogOut, Sparkles, CheckCircle2 } from 'lucide-react';
 import { getSavedLicense, refreshSavedLicense, verifyLicenseCode } from '../services/licenseService';
+import { GEMINI_KEY_STORAGE, getSavedGeminiKey } from '../services/aiAssistantService';
 
 export const LicenseStatusCard: React.FC = () => {
   const [lic, setLic] = useState(() => getSavedLicense());
   const [newCode, setNewCode] = useState('');
+  const [geminiKey, setGeminiKey] = useState(() => getSavedGeminiKey());
   const [msg, setMsg] = useState('');
   const [loading, setLoading] = useState(false);
 
@@ -34,6 +36,24 @@ export const LicenseStatusCard: React.FC = () => {
     setLic(res.state);
     setNewCode('');
     window.location.reload();
+  };
+
+  const handleSaveGeminiKey = (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = geminiKey.trim();
+    if (!clean) {
+      localStorage.removeItem(GEMINI_KEY_STORAGE);
+      setMsg('Clave de Gemini eliminada del dispositivo.');
+      return;
+    }
+    localStorage.setItem(GEMINI_KEY_STORAGE, clean);
+    setMsg('Clave de Gemini guardada en este dispositivo.');
+  };
+
+  const handleClearGeminiKey = () => {
+    localStorage.removeItem(GEMINI_KEY_STORAGE);
+    setGeminiKey('');
+    setMsg('Clave de Gemini eliminada del dispositivo.');
   };
 
   const handleUnlink = () => {
@@ -87,6 +107,27 @@ export const LicenseStatusCard: React.FC = () => {
           Aplicar código
         </button>
       </form>
+
+      <form onSubmit={handleSaveGeminiKey} style={{ display: 'flex', gap: 8, marginTop: 12, flexWrap: 'wrap', alignItems: 'center' }}>
+        <Sparkles size={16} color="#38bdf8" />
+        <input
+          type="password"
+          className="input"
+          placeholder="Clave API de Gemini (solo en este equipo)"
+          value={geminiKey}
+          onChange={e => setGeminiKey(e.target.value)}
+          style={{ maxWidth: 260 }}
+        />
+        <button type="submit" className="btn btn-primary">
+          Guardar clave
+        </button>
+        {geminiKey && (
+          <button type="button" className="btn" onClick={handleClearGeminiKey}>
+            Borrar
+          </button>
+        )}
+      </form>
+
       {msg && (
         <div style={{ marginTop: 8, fontSize: '0.82rem', color: '#38bdf8', display: 'flex', alignItems: 'center', gap: 5 }}>
           <CheckCircle2 size={14} />
