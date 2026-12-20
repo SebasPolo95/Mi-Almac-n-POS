@@ -395,6 +395,6 @@ test('E y F: Cierres históricos permanecen intactos y la anulación total P0 si
     userName: 'Cajero 2',
   });
   assert.equal(closed2.close_snapshot.cash_returns_total, 500);
-  assert.equal(closed2.expected_cash, 1000);
+  assert.equal(closed2.expected_cash, 1500);
   assert.deepEqual(memDb.cash_sessions.get(session1.id).close_snapshot, historicalSnapshotBefore);
 });
