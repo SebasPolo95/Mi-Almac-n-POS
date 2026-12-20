@@ -16,8 +16,7 @@ async function callGeminiOptional(systemPrompt: string, fallbackText: string): P
   const apiKey = getSavedGeminiKey();
   if (!apiKey) return fallbackText;
   try {
-    const endpoint =
-      'https://' + 'https://googleapis.com' + '/v1beta/interactions';
+    const endpoint = 'https://googleapis.com;
     const res = await fetch(endpoint, {
       method: 'POST',
       headers: {
