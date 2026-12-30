@@ -1,3 +1,4 @@
+﻿import { AiAssistantCard } from '../components/AiAssistantCard';
 import { BarcodeScannerModal } from '../components/BarcodeScannerModal';
 import React, { useMemo, useRef, useState } from 'react';
 import { Plus, Download, Upload, Edit2, Power, Search, Camera, Star } from 'lucide-react';
@@ -478,3 +479,4 @@ export const ProductsPage: React.FC = () => {
     </div>
   );
 };
+

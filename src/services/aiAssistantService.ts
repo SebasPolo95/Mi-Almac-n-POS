@@ -1,7 +1,7 @@
 ﻿import { GEMINI_API_KEY } from '../config/edition';
 import { Product, Sale, CashSession, CashMovement, Customer } from '../types';
 
-export type AiRole = 'repositor' | 'analista_caja';
+export type AiRole = 'repositor' | 'analista_caja' | 'promos_precios';
 export const GEMINI_KEY_STORAGE = 'gaevo_gemini_api_key';
 
 export function getSavedGeminiKey(): string {
@@ -187,6 +187,77 @@ export async function runIa2AnalistaCaja(
 
   return callGeminiOptional(
     'Eres IA 2, Analista Financiero y de Caja de un almacén en Argentina. Resume margen, riesgos y 2 acciones concretas.',
+    fallback
+  );
+}
+
+export async function runIa3PromosPrecios(products: Product[], sales: Sale[]): Promise<string> {
+  const activos = products.filter(p => p.active);
+
+  // 1. Productos con margen bruto apretado (< 18%) frente al costo
+  const margenBajo = activos
+    .map(p => {
+      const raw = p as unknown as { cost_price?: number; costPrice?: number; sale_price?: number; salePrice?: number; price?: number };
+      const costo = raw.cost_price ?? raw.costPrice ?? 0;
+      const venta = raw.sale_price ?? raw.salePrice ?? raw.price ?? 0;
+      const margen = venta > 0 && costo > 0 ? ((venta - costo) / venta) * 100 : 100;
+      const sugerido = costo > 0 ? Math.ceil((costo * 1.3) / 50) * 50 : venta;
+      return { name: p.name, costo, venta, margen, sugerido };
+    })
+    .filter(x => x.costo > 0 && x.venta > 0 && x.margen < 18)
+    .sort((a, b) => a.margen - b.margen);
+
+  // 2. Productos con stock disponible sin ventas en los últimos 15 días
+  const vendidosIds = new Set<string>();
+  const hace15Dias = Date.now() - 15 * 24 * 60 * 60 * 1000;
+  sales
+    .filter(s => isConfirmedSale(s) && new Date(getSaleDate(s)).getTime() >= hace15Dias)
+    .forEach(s =>
+      s.items.forEach(i => {
+        const item = i as unknown as { product_id?: string; productId?: string };
+        const id = item.product_id || item.productId;
+        if (id) vendidosIds.add(id);
+      })
+    );
+
+  const candidatosPromo = activos
+    .filter(p => p.stock >= 3 && !vendidosIds.has(p.id))
+    .sort((a, b) => b.stock - a.stock)
+    .slice(0, 4);
+
+  const secciones: string[] = ['AJUSTE DE PRECIOS Y MÁRGENES'];
+  if (margenBajo.length > 0) {
+    margenBajo.slice(0, 8).forEach(m => {
+      secciones.push(
+        `- ${m.name}: Costo $${m.costo.toLocaleString('es-AR')} · Venta $${m.venta.toLocaleString('es-AR')} (Margen ${m.margen.toFixed(1)}%) -> Sugerido: $${m.sugerido.toLocaleString('es-AR')}`
+      );
+    });
+  } else {
+    secciones.push('- Todos tus productos con costo cargado mantienen un margen saludable (>= 18%).');
+  }
+
+  secciones.push('\nMENSAJE LISTO PARA WHATSAPP / ESTADOS:');
+  if (candidatosPromo.length > 0) {
+    const listaPromo = candidatosPromo
+      .map(p => {
+        const raw = p as unknown as { sale_price?: number; salePrice?: number; price?: number };
+        const venta = raw.sale_price ?? raw.salePrice ?? raw.price ?? 0;
+        const promo = venta > 0 ? Math.floor((venta * 0.9) / 50) * 50 : 0;
+        return `• ${p.name}${promo > 0 ? ` a solo $${promo.toLocaleString('es-AR')}` : ''}`;
+      })
+      .join('\n');
+    secciones.push(
+      `🛒 ¡OFERTAS DEL DÍA EN EL ALMACÉN! 🔥\nAprovechá estos precios especiales hasta agotar stock:\n${listaPromo}\n📍 ¡Te esperamos hoy o pedinos por acá!`
+    );
+  } else {
+    secciones.push(
+      '🛒 ¡PROMO ESPECIAL DE LA SEMANA! 🔥\nLlevando 2 unidades en productos seleccionados tenés descuento en el acto.\n📍 ¡Pasá por el almacén o escribinos por WhatsApp!'
+    );
+  }
+
+  const fallback = secciones.join('\n');
+  return callGeminiOptional(
+    'Eres IA 3, Especialista en Precios y Marketing de un almacén en Argentina. Mantén dos bloques claros: 1) Alertas de precios/márgenes y 2) Un mensaje corto, vendedor y con emojis listo para copiar y pegar en WhatsApp.',
     fallback
   );
 }
