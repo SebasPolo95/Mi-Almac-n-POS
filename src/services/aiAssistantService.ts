@@ -15,33 +15,36 @@ export function getSavedGeminiKey(): string {
 async function callGeminiOptional(systemPrompt: string, fallbackText: string): Promise<string> {
   const apiKey = getSavedGeminiKey();
   if (!apiKey) return fallbackText;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4500);
   try {
     const host = ['generativelanguage', 'googleapis', 'com'].join('.');
-    const endpoint = 'https://' + host + '/v1beta/interactions';
+    const endpoint = `https://${host}/v1beta/models/gemini-2.5-flash-lite:generateContent`;
     const res = await fetch(endpoint, {
       method: 'POST',
+      signal: controller.signal,
       headers: {
         'Content-Type': 'application/json',
         'x-goog-api-key': apiKey,
       },
       body: JSON.stringify({
-        model: 'gemini-3.8-flash',
-        input: `${systemPrompt}\n\nDatos del comercio:\n${fallbackText}`,
+        systemInstruction: { parts: [{ text: systemPrompt }] },
+        contents: [{ role: 'user', parts: [{ text: fallbackText }] }],
+        generationConfig: {
+          maxOutputTokens: 320,
+          temperature: 0.4,
+          thinkingConfig: { thinkingBudget: 0 },
+        },
       }),
     });
     if (!res.ok) return fallbackText;
     const data = await res.json();
-    const text =
-      data?.outputs
-        ?.map((o: { text?: string }) => o?.text || '')
-        .join('\n')
-        .trim() ||
-      data?.output?.text ||
-      data?.candidates?.[0]?.content?.parts?.[0]?.text ||
-      '';
+    const text = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || '';
     return text || fallbackText;
   } catch {
     return fallbackText;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -266,4 +269,5 @@ export async function runIa3PromosPrecios(products: Product[], sales: Sale[]): P
     fallback
   );
 }
+
 
