@@ -1,4 +1,4 @@
-const DB_NAME = 'mi_almacen_pos_db';
+﻿const DB_NAME = 'mi_almacen_pos_db';
 const DB_VERSION = 4;
 
 export type StoreName =
@@ -168,5 +168,29 @@ export async function idbDelete(storeName: StoreName, key: string): Promise<void
     store.delete(key);
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
+  });
+}
+
+export interface IdbBatchPutOp {
+  storeName: StoreName;
+  value: unknown;
+}
+
+/**
+ * Ejecuta múltiples escrituras en una única transacción readwrite de IndexedDB.
+ * Si cualquier operación falla, IndexedDB revierte toda la transacción atómicamente.
+ */
+export async function idbPutBatch(ops: IdbBatchPutOp[]): Promise<void> {
+  if (ops.length === 0) return;
+  const db = await openDatabase();
+  const stores = Array.from(new Set(ops.map((o) => o.storeName)));
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(stores, 'readwrite');
+    for (const op of ops) {
+      tx.objectStore(op.storeName).put(op.value);
+    }
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('Transacción IndexedDB abortada'));
   });
 }

@@ -158,6 +158,10 @@ export async function runIa2AnalistaCaja(
     return getLocalDateKey(raw.created_at || raw.createdAt || '') === hoyLocal;
   });
 
+  const ingresosManuales = movsAnalizados
+    .filter(m => m.type === 'income')
+    .reduce((acc, m) => acc + (m.amount || 0), 0);
+
   const gastosOperativos = movsAnalizados
     .filter(m => m.type === 'expense')
     .reduce((acc, m) => acc + (m.amount || 0), 0);
@@ -269,5 +273,6 @@ export async function runIa3PromosPrecios(products: Product[], sales: Sale[]): P
     fallback
   );
 }
+
 
 
