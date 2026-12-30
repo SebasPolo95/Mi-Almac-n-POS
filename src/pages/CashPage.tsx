@@ -1,4 +1,4 @@
-import { AiAssistantCard } from '../components/AiAssistantCard';
+﻿import { AiAssistantCard } from '../components/AiAssistantCard';
 import React, { useMemo, useState } from 'react';
 import { LockOpen, Lock, PlusCircle, MinusCircle, Printer } from 'lucide-react';
 import { useApp } from '../context/AppContext';
@@ -126,7 +126,7 @@ export const CashPage: React.FC = () => {
       const closed = await closeCashSession({
         sessionId: currentSession.id,
         countedCash: parsedCounted,
-        expectedCash: cashAvailableNow,
+        expectedCash: sessionSummary?.expectedCash ?? cashAvailableNow,
         userName: currentUser?.full_name || 'Usuario',
         notes: closeNotes,
       });
@@ -199,7 +199,7 @@ export const CashPage: React.FC = () => {
 
             <div className="card">
               <div className="kpi-label">Efectivo esperado en caja</div>
-              <div className="kpi-value">{formatARS(cashAvailableNow)}</div>
+              <div className="kpi-value">{formatARS(sessionSummary?.expectedCash ?? cashAvailableNow)}</div>
               <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
                 Inicial + ventas efvo. + ingresos - egresos/retiros
               </div>
@@ -268,7 +268,7 @@ export const CashPage: React.FC = () => {
                 <Lock size={19} color="var(--danger)" /> Cierre de Caja
               </h3>
               <div style={{ padding: 10, borderRadius: 8, background: 'var(--surface-alt)', fontSize: '0.9rem' }}>
-                <div>Efectivo esperado en sistema: <strong>{formatARS(cashAvailableNow)}</strong></div>
+                <div>Efectivo esperado en sistema: <strong>{formatARS(sessionSummary?.expectedCash ?? cashAvailableNow)}</strong></div>
                 {(sessionSummary?.cashReturnsTotal || 0) > 0 && (
                   <div style={{ color: 'var(--danger)' }}>
                     Devoluciones en efectivo: <strong>-{formatARS(sessionSummary?.cashReturnsTotal || 0)}</strong>
@@ -407,3 +407,4 @@ export const CashPage: React.FC = () => {
     </div>
   );
 };
+

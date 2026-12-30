@@ -1,4 +1,4 @@
-import { GEMINI_API_KEY } from '../config/edition';
+﻿import { GEMINI_API_KEY } from '../config/edition';
 import { Product, Sale, CashSession, CashMovement, Customer } from '../types';
 
 export type AiRole = 'repositor' | 'analista_caja';
@@ -16,7 +16,8 @@ async function callGeminiOptional(systemPrompt: string, fallbackText: string): P
   const apiKey = getSavedGeminiKey();
   if (!apiKey) return fallbackText;
   try {
-    const endpoint = "https://generativelanguage.googleapis.com/v1beta/interactions";
+    const host = ['generativelanguage', 'googleapis', 'com'].join('.');
+    const endpoint = 'https://' + host + '/v1beta/interactions';
     const res = await fetch(endpoint, {
       method: 'POST',
       headers: {
@@ -42,6 +43,12 @@ async function callGeminiOptional(systemPrompt: string, fallbackText: string): P
   } catch {
     return fallbackText;
   }
+}
+
+function getLocalDateKey(isoOrDate: string | Date = new Date()): string {
+  const d = typeof isoOrDate === 'string' ? new Date(isoOrDate) : isoOrDate;
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleDateString('en-CA'); // YYYY-MM-DD en hora local del dispositivo
 }
 
 function isConfirmedSale(sale: Sale): boolean {
@@ -118,10 +125,20 @@ export async function runIa2AnalistaCaja(
   customers: Customer[],
   _products?: Product[]
 ): Promise<string> {
-  const hoy = new Date().toISOString().slice(0, 10);
-  const ventasHoy = sales.filter(s => isConfirmedSale(s) && getSaleDate(s).startsWith(hoy));
-  const totalFacturado = ventasHoy.reduce((acc, s) => acc + (s.total || 0), 0);
-  const totalCosto = ventasHoy.reduce(
+  const hoyLocal = getLocalDateKey(new Date());
+
+  const ventasAnalizadas = sales.filter(s => {
+    if (!isConfirmedSale(s)) return false;
+    if (session?.id) {
+      const sSession = (s as unknown as { session_id?: string; cash_session_id?: string }).session_id ||
+        (s as unknown as { cash_session_id?: string }).cash_session_id;
+      if (sSession) return sSession === session.id;
+    }
+    return getLocalDateKey(getSaleDate(s)) === hoyLocal;
+  });
+
+  const totalFacturado = ventasAnalizadas.reduce((acc, s) => acc + (s.total || 0), 0);
+  const totalCosto = ventasAnalizadas.reduce(
     (acc, s) =>
       acc +
       s.items.reduce((sum, it) => {
@@ -131,15 +148,24 @@ export async function runIa2AnalistaCaja(
       }, 0),
     0
   );
-  const egresosHoy = movements
-    .filter(m => {
-      const raw = m as unknown as { created_at?: string; createdAt?: string };
-      const fecha = raw.created_at || raw.createdAt || '';
-      return m.type === 'expense' && fecha.startsWith(hoy);
-    })
+
+  const movsAnalizados = movements.filter(m => {
+    if (session?.id && m.session_id) return m.session_id === session.id;
+    const raw = m as unknown as { created_at?: string; createdAt?: string };
+    return getLocalDateKey(raw.created_at || raw.createdAt || '') === hoyLocal;
+  });
+
+  const gastosOperativos = movsAnalizados
+    .filter(m => m.type === 'expense')
     .reduce((acc, m) => acc + (m.amount || 0), 0);
 
-  const gananciaNeta = totalFacturado - totalCosto - egresosHoy;
+  const retiros = movsAnalizados
+    .filter(m => m.type === 'withdrawal')
+    .reduce((acc, m) => acc + (m.amount || 0), 0);
+
+  const gananciaBruta = totalFacturado - totalCosto;
+  const gananciaNeta = gananciaBruta - gastosOperativos;
+
   const getDebt = (c: Customer): number => {
     const raw = c as unknown as { current_debt?: number; currentDebt?: number; balance?: number };
     return raw.current_debt ?? raw.currentDebt ?? raw.balance ?? 0;
@@ -148,10 +174,11 @@ export async function runIa2AnalistaCaja(
   const deudaTotal = deudores.reduce((acc, c) => acc + getDebt(c), 0);
 
   const fallback = [
-    `REPORTE DE CAJA Y RENTABILIDAD (${hoy}):`,
-    `- Ventas confirmadas hoy: ${ventasHoy.length} tickets por $${totalFacturado.toLocaleString('es-AR')}`,
-    `- Ganancia neta estimada (descontando costos y gastos): $${gananciaNeta.toLocaleString('es-AR')}`,
-    `- Gastos operativos registrados: $${egresosHoy.toLocaleString('es-AR')}`,
+    `REPORTE DE CAJA Y RENTABILIDAD (${hoyLocal}):`,
+    `- Ventas confirmadas (${session ? 'turno actual' : 'hoy'}): ${ventasAnalizadas.length} tickets por $${totalFacturado.toLocaleString('es-AR')}`,
+    `- Margen bruto (ventas menos costo de mercadería): $${gananciaBruta.toLocaleString('es-AR')}`,
+    `- Gastos operativos del turno: $${gastosOperativos.toLocaleString('es-AR')}${retiros > 0 ? ` · Retiros: $${retiros.toLocaleString('es-AR')}` : ''}`,
+    `- Ganancia neta estimada: $${gananciaNeta.toLocaleString('es-AR')}`,
     `- Estado de caja actual: ${session ? 'ABIERTA' : 'CERRADA'}`,
     deudores.length > 0
       ? `\nCUENTAS CORRIENTES (FIADOS):\n- ${deudores.length} clientes deben $${deudaTotal.toLocaleString('es-AR')} en total.`
