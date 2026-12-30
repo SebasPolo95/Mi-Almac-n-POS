@@ -220,10 +220,15 @@ export async function runIa3PromosPrecios(products: Product[], sales: Sale[]): P
       })
     );
 
-  const candidatosPromo = activos
+  const sinRotacion = activos
     .filter(p => p.stock >= 3 && !vendidosIds.has(p.id))
-    .sort((a, b) => b.stock - a.stock)
-    .slice(0, 4);
+    .sort((a, b) => b.stock - a.stock);
+
+  const mayorStock = activos
+    .filter(p => p.stock >= 3 && vendidosIds.has(p.id))
+    .sort((a, b) => b.stock - a.stock);
+
+  const candidatosPromo = [...sinRotacion, ...mayorStock].slice(0, 4);
 
   const secciones: string[] = ['AJUSTE DE PRECIOS Y MÁRGENES'];
   if (margenBajo.length > 0) {
@@ -261,3 +266,4 @@ export async function runIa3PromosPrecios(products: Product[], sales: Sale[]): P
     fallback
   );
 }
+
