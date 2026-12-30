@@ -151,7 +151,8 @@ export const ProductsPage: React.FC = () => {
         <div style={{ display: 'flex', gap: 10, flex: 1, minWidth: 240 }}>
           <div style={{ position: 'relative', flex: 1 }}>
             <Search size={18} style={{ position: 'absolute', left: 12, top: 13, color: 'var(--text-muted)' }} />
-            <input
+            <AiAssistantCard role="promos_precios" />
+      <input
               className="input"
               style={{ paddingLeft: 38 }}
               placeholder="Buscar producto, código, categoría o proveedor..."
@@ -479,4 +480,5 @@ export const ProductsPage: React.FC = () => {
     </div>
   );
 };
+
 
